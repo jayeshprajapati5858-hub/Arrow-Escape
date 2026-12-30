@@ -17,6 +17,7 @@ const STATIC_FILES = [
   'style.css',
   'app.js',
   'home.js',
+  'daily.js',
   'engine.js',
   'model.js',
   'modes.js',
