@@ -1,13 +1,14 @@
 import {createHomeUI} from './home.js';
 import {analytics} from './analytics.js';
 import {direction,collisionDistance,motionRoute,isLocked,blockers,activeColor,COLOR_ORDER,iceState,moveGroup,bombState,gateState,switchProtected,dependencies} from './engine.js';
-import {newRun,getSafeArrow,move,undo,shouldNudge,rulesFor,progressOf,homeSnapshot,starGain} from './model.js';
+import {newRun,getSafeArrow,move,undo,shouldNudge,rulesFor,progressOf,homeSnapshot,starGain,currentBombCountdown,firstUnclearedLevel} from './model.js';
 import {readCampaigns,writeCampaign,MODE_SELECTION_KEY} from './modes.js';
 import {todayKey,formatDailyDate,getDailyLevel,readDailyState,writeDailyState,getDisplayStreak,isCompletedToday,recordDailyCompletion} from './daily.js';
 const $=id=>document.getElementById(id),NS='http://www.w3.org/2000/svg';
+const BOMB_TUTORIAL_KEY='arrow-escape-bomb-tutorial-v1';
 let campaigns,selectedMode='adventure',levels,profile,run,level,busy=false,token=0,scale=1,pan={x:0,y:0},lastFocus,saveAvailable=true,view='home',homeUI=null,enteringHomeGame=false,pendingHomeStars=0,transformRaf=0,gestureResetTimer=0,lastClockText='';
 let modalType='',hinted=null,flashTimer,toastTimer,audioContext,pointStep=28,idleSeconds=0,introAnimations=[],lossRetryTimers=[];
-let comboCount=0,lastEscapeAt=0,comboTimer=0,comboAnim=null;
+let comboCount=0,lastEscapeAt=0,comboTimer=0,comboAnim=null,lastBombLoss=false;
 let isDaily=false,dailyDate='',dailyState=null,dailyLevelCache=new Map();
 const travelFrames=new Set(),travelResolvers=new Set();
 const motion=matchMedia('(prefers-reduced-motion: reduce)'),elements=new Map();
@@ -84,7 +85,7 @@ function loadDaily(restart=false,present=true){
 }
 function loadLevel(number,restart=false,present=true){
  if(isDaily){loadDaily(restart,present);return;}
- token++;cancelTravel();introAnimations.forEach(a=>a.cancel());introAnimations=[];busy=false;clearTimeout(flashTimer);hinted=null;resetCombo();interaction();profile.current=number;level=levels[number-1];
+ token++;cancelTravel();introAnimations.forEach(a=>a.cancel());introAnimations=[];busy=false;clearTimeout(flashTimer);hinted=null;lastBombLoss=false;resetCombo();interaction();profile.current=number;level=levels[number-1];
  run=!restart&&profile.run?.level===number?profile.run:newRun(number,profile.settings.challenge);level=rulesFor(level,run);
  const plainMaze=selectedMode==='adventure'&&level.mode==='classic';
  $('app').classList.toggle('maze-game',plainMaze);
@@ -93,13 +94,13 @@ function loadLevel(number,restart=false,present=true){
  $('levelNumber').textContent=number;$('gameFootnote').textContent='A little focus. A clear way out.';$('app').classList.toggle('color-game',selectedMode==='color');$('app').classList.toggle('adventure-game',selectedMode==='adventure');$('app').classList.toggle('mirror-game',level.mode==='mirror');$('app').classList.toggle('ice-game',level.mode==='ice');$('app').classList.toggle('bomb-game',level.mode==='bomb');$('app').classList.toggle('gates-game',level.mode==='gates');$('chapter').textContent=selectedMode==='adventure'?`${level.name.toUpperCase()}`:level.mode==='color'?'COLOR ORDER':level.mode==='golden'?'GOLDEN ARROW':level.mode==='keys'?'KEY & LOCK':level.name.toUpperCase();document.title=`Level ${number} · Arrow Escape`;resetZoom();renderBoard();updateStatus();save();
  say(selectedMode==='adventure'?adventureInstruction():level.mode==='color'?colorInstruction():level.mode==='golden'?'Clear a path, then free the gold arrow. That is your goal.':level.mode==='keys'?'Find the key arrow. Release it to open the locked path.':run.rules==='classic'&&levels[number-1].mode?'Your saved attempt keeps its original rules. Restart to try the new challenge.':run.removed.length?'Welcome back. Your path is waiting.':level.shape?`A new ${level.shape} to untangle. One arrow at a time.`:'Tap a clear arrow. Let it find its way out.');
   if(present&&view==='game')analytics.levelStart({game_mode:selectedMode,level_number:number,level_name:level.name,puzzle_type:level.mode||'classic'});
-  if(present){animateIntro();syncGuide();if(run.outcome==='won')showWin(false);else if(run.outcome==='lost')showLoss();}else if(run.outcome==='won')recordWin();
+  if(present){animateIntro();syncGuide();if(run.outcome==='won')showWin(false);else if(run.outcome==='lost')showLoss();else if(view==='game'&&selectedMode==='adventure'&&level.mode==='bomb'&&!modalType)maybeShowBombTutorial();}else if(run.outcome==='won')recordWin();
 }
 function clearHighlight(){clearTimeout(flashTimer);hinted=null;for(const{g}of elements.values())g.classList.remove('hinted','guided','blocked','obstacle','ice-trigger','pair-preview','gate-needed','switch-hint');$('guidance').replaceChildren();$('pairLinks').replaceChildren();$('coach').hidden=true;}
 async function attempt(id){
  if(view!=='game'||busy||modalType||run.outcome!=='playing')return;const a=level.arrows.find(a=>a.id===id);if(!a)return;
  const guided=level.tutorial&&profile.guideSteps<2;unlockAudio();interaction();introAnimations.forEach(animation=>animation.cancel());introAnimations=[];clearHighlight();
- const previousRemoved=[...run.removed],previousColor=level.mode==='color'?activeColor(level,new Set(run.removed)):null,change=move(level,run,id);
+ const previousRemoved=[...run.removed],previousCountdown=level.mode==='bomb'?currentBombCountdown(level,run):null,previousColor=level.mode==='color'?activeColor(level,new Set(run.removed)):null,change=move(level,run,id);
  if(change.kind==='ignored')return;if(change.kind==='gate-order'){gateNotice(id,true);return;}if(change.kind==='locked'){lockedNotice(id);if(level.mode!=='ice')syncGuide();return;}
  run=change.run;busy=true;save();const group=moveGroup(level,id);if(level.mode==='mirror')previewPair(id);
  if(change.kind==='blocked'){
@@ -111,6 +112,16 @@ async function attempt(id){
   if(t!==token)return;busy=false;updateStatus();if(run.outcome==='lost'){showLoss();return;}clearTimeout(flashTimer);flashTimer=setTimeout(()=>{clearHighlight();syncGuide();},800);return;
  }
  if(guided){profile.guideSteps=Math.min(2,profile.guideSteps+1);save();}
+ if(change.bombTriggered){
+  resetCombo();
+  if(run.outcome==='lost')lastBombLoss=true;
+  updateStatus();heartPop(run.lives);vibrate([45,25,65]);
+  say(`Fuse reached 0! Lost 1 heart and countdown reset to ${level.bombMoves}.`,true);
+  const t=token;await Promise.all([...group.map(key=>animateEscape(level.arrows.find(arrow=>arrow.id===key))),animateBombExplosion()]);if(t!==token)return;
+  busy=false;updateStatus();syncMechanics(false,previousColor,previousRemoved,previousCountdown);syncGuide();
+  if(run.outcome==='won')showWin(true);else if(run.outcome==='lost')showLoss();else save();
+  return;
+ }
  const now=performance.now();
  comboCount=lastEscapeAt&&now-lastEscapeAt<=3000?comboCount+1:1;
  lastEscapeAt=now;
@@ -119,8 +130,8 @@ async function attempt(id){
  if(comboCount>=2)showCombo(comboCount);
  say(level.mode==='mirror'?'In sync. Two paths, one escape.':profile.guideSteps===2&&guided?'You have got it! Now find the other clear paths.':run.removed.length%5===0?`${run.removed.length} arrows set free. Keep the flow going.`:'Nice! One clear path opens another.');
  const t=token;await Promise.all(group.map(key=>animateEscape(level.arrows.find(arrow=>arrow.id===key))));if(t!==token)return;
- busy=false;updateStatus();syncMechanics(a.id===level.keyId&&level.mode==='keys',previousColor,previousRemoved);syncGuide();
- if(run.outcome==='won')showWin(true);else if(run.outcome==='lost'){busy=true;if(bombState(level,new Set(run.removed)).exploded)await animateBombExplosion();if(t!==token)return;busy=false;showLoss();}else save();
+ busy=false;updateStatus();syncMechanics(a.id===level.keyId&&level.mode==='keys',previousColor,previousRemoved,previousCountdown);syncGuide();
+ if(run.outcome==='won')showWin(true);else if(run.outcome==='lost'){showLoss();}else save();
 }
 function animateEscape(a){
  const entry=elements.get(a.id);if(!entry)return Promise.resolve();entry.g.classList.add('departing');entry.g.setAttribute('aria-hidden','true');entry.g.setAttribute('tabindex','-1');
@@ -148,11 +159,16 @@ function useHint(){
  if(level.tutorial&&profile.guideSteps<2){syncGuide();return;}
  clearHighlight();const a=getSafeArrow(level,run);if(!a){if(level.mode==='bomb')say('The bomb needs more moves than remain. Undo a recent move or restart. No hint spent.');return;}run.hints--;hinted=a.id;moveGroup(level,a.id).forEach(key=>elements.get(key)?.g.classList.add('hinted'));if(level.mode==='mirror')previewPair(a.id);resetZoom();say(level.mode==='bomb'&&!bombState(level,new Set(run.removed)).defused?(a.id===level.bombId?'The bomb arrow is ready. Release it to defuse the fuse.':'This path helps you reach the bomb in time.'):level.mode==='gates'?'This highlighted path helps clear the open gates or reach a switch.':level.mode==='mirror'?'Both highlighted arrows have clear exits. Tap either one.':level.mode==='color'?`The highlighted ${a.color} arrow has a clear exit. Tap it to escape.`:level.mode==='golden'?(a.id===level.goalId?'The gold arrow is ready. Tap it to escape.':'This path helps open the way to gold.'):level.mode==='keys'&&!run.removed.includes(level.keyId)?(a.id===level.keyId?'The key arrow is ready. Release it to open the lock.':'This path helps you reach the key arrow.'):'The highlighted arrow has a clear path. Tap to release it.');updateStatus();save();
 }
-function doUndo(){if(view!=='game'||busy||run.outcome!=='playing'||!run.history.length)return;interaction();clearHighlight();run=undo(run);renderBoard();updateStatus();syncGuide();save();say('One step back. A fresh perspective.');}
+function doUndo(){if(view!=='game'||busy||run.outcome!=='playing'||!run.history.length)return;interaction();clearHighlight();run=undo(run,level);renderBoard();updateStatus();syncGuide();save();say('One step back. A fresh perspective.');}
 function recordWin(){
  const stars=Math.max(1,3-run.mistakes);
  if(isDaily){dailyState=recordDailyCompletion(dailyState||readDailyState(localStorage,dailyDate),dailyDate,{stars,elapsed:run.elapsed,mistakes:run.mistakes});dailyState.todayRun=null;if(!writeDailyState(localStorage,dailyState))saveAvailable=false;return;}
- const old=profile.results[run.level];pendingHomeStars+=starGain(old?.stars,stars);profile.results[run.level]={stars:Math.max(old?.stars||0,stars),elapsed:old?Math.min(old.elapsed,run.elapsed):run.elapsed};profile.unlocked=Math.max(profile.unlocked,Math.min(levels.length,run.level+1));save();
+ const old=profile.results[run.level];pendingHomeStars+=starGain(old?.stars,stars);profile.results[run.level]={stars:Math.max(old?.stars||0,stars),elapsed:old?Math.min(old.elapsed,run.elapsed):run.elapsed};
+ const nextOpen=firstUnclearedLevel(profile.results,levels.length);
+ profile.unlocked=Math.max(profile.unlocked,nextOpen,Math.min(levels.length,run.level+1));
+ profile.current=nextOpen;
+ save();
+ homeUI?.render(0);
 }
 function clearLossTimers(){lossRetryTimers.forEach(id=>clearTimeout(id));lossRetryTimers=[];}
 function openModal(type,html,wide=false){clearLossTimers();interaction();lastFocus=document.activeElement;modalType=type;syncScreenInert();$('modalContent').innerHTML=html;$('modal').classList.toggle('is-settings-sheet',type==='settings');$('modal').classList.toggle('is-level-map',type==='levels');$('modal').classList.toggle('is-loss-dialog',type==='loss');$('modal').classList.toggle('is-win-dialog',type==='win');$('modal').hidden=false;document.querySelector('.modal-card').classList.toggle('wide',wide);$('closeModal').hidden=type==='win'||type==='loss';requestAnimationFrame(()=>{const target=type==='levels'?$('closeModal'):($('modalContent').querySelector('button,input')||document.querySelector('.modal-card'));target.focus({preventScroll:true});});}
@@ -255,7 +271,7 @@ function lossRemainingInfo(){
 function showLoss(){
  resetCombo();
  if(!isDaily)analytics.levelEnd(false);
- const exploded=bombState(level,new Set(run.removed)).exploded;
+ const exploded=lastBombLoss;
  const timedOut=!exploded&&run.timed&&run.elapsed>=timeLimit();
  const pct=Math.max(0,Math.min(100,progressOf(level,run)));
  const {left,unit,suffix}=lossRemainingInfo();
@@ -563,7 +579,12 @@ function toggleSound(){const enabled=!profile.settings.sound;for(const[mode,camp
 function showHome(focus=true){
  if(!profile||!run)return;token++;cancelTravel();introAnimations.forEach(a=>a.cancel());introAnimations=[];busy=false;clearHighlight();resetCombo();
  if(run.outcome==='won')recordWin();save();
- if(isDaily){isDaily=false;({levels,profile}=campaigns[selectedMode]);level=levels[profile.current-1];run=profile.run?.level===profile.current?profile.run:newRun(profile.current,profile.settings.challenge);}
+ if(isDaily){isDaily=false;({levels,profile}=campaigns[selectedMode]);}
+ const nextOpen=firstUnclearedLevel(profile.results,levels.length);
+ profile.unlocked=Math.max(profile.unlocked,nextOpen);
+ if(!profile.run||profile.run.outcome!=='playing'||profile.results[profile.run.level]){profile.current=nextOpen;}
+ level=levels[Math.min(levels.length,Math.max(1,profile.current))-1];
+ run=profile.run?.level===profile.current?profile.run:newRun(profile.current,profile.settings.challenge);
  dailyDate=todayKey();dailyState=readDailyState(localStorage,dailyDate);
  dismissResult();view='home';$('app').hidden=true;$('homeScreen').hidden=false;syncScreenInert();document.title='Arrow Escape · A little focus. A clear way out.';
  const gained=pendingHomeStars;pendingHomeStars=0;homeUI?.render(gained);if(focus)$('homeStart').focus();
@@ -581,12 +602,14 @@ async function startDailyFromHome(){
 async function startFromHome(number=null,forceRestart=false){
  if(view!=='home'||enteringHomeGame||!profile)return;
  isDaily=false;
- const target=number??homeSnapshot(profile,levels.length).resumeLevel;if(!Number.isInteger(target)||target<1||target>profile.unlocked)return;
+ const target=number??homeSnapshot(profile,levels.length).resumeLevel;
+ profile.unlocked=Math.max(profile.unlocked,firstUnclearedLevel(profile.results,levels.length));
+ if(!Number.isInteger(target)||target<1||target>profile.unlocked)return;
  enteringHomeGame=true;syncScreenInert();unlockAudio();tone('escape');
  try{await homeUI.launch();}finally{
   enteringHomeGame=false;view='game';$('homeScreen').hidden=true;$('app').hidden=false;syncScreenInert();
    analytics.gameStart(selectedMode);
-   const restart=forceRestart||run.level!==target||run.outcome!=='playing';loadLevel(target,restart);$('board').setAttribute('tabindex','-1');$('board').focus();
+   const restart=forceRestart||profile.run?.level!==target||profile.run?.outcome!=='playing';loadLevel(target,restart);$('board').setAttribute('tabindex','-1');$('board').focus();
  }
 }
 function showFeature(kind){
@@ -598,7 +621,40 @@ function showFeature(kind){
 
 
 const ADVENTURE_ICONS={classic:'↗',mirror:'⇄',ice:'❄',bomb:'◉',gates:'⇆'};
-function adventureInstruction(){if(run.rules==='classic'&&['bomb','gates'].includes(levels[run.level-1].mode))return 'Your saved Grand Maze rules are preserved. Restart to try the new challenge.';if(level.mode==='bomb')return bombState(level,new Set(run.removed)).defused?'Bomb defused. Now clear the rest of the maze.':`Free the bomb within ${level.bombMoves} successful moves. Blocked taps cost a heart, not a move.`;if(level.mode==='gates')return 'Release an S-marked switch to swap A/B gates. Clear open gates before the last switch.';return level.mode==='mirror'?'Tap either numbered arrow. Both partners must have a clear exit.':level.mode==='ice'?'Tap an ice shell to reveal its marked paths. Free them to crack the ice.':'';}
+function adventureInstruction(){if(run.rules==='classic'&&['bomb','gates'].includes(levels[run.level-1].mode))return 'Your saved Grand Maze rules are preserved. Restart to try the new challenge.';if(level.mode==='bomb')return bombState(level,new Set(run.removed),currentBombCountdown(level,run)).defused?'Bomb defused. Now clear the rest of the maze.':`Each freed arrow lowers the fuse by 1. At 0, you lose 1 heart and it resets to ${level.bombMoves}.`;if(level.mode==='gates')return 'Release an S-marked switch to swap A/B gates. Clear open gates before the last switch.';return level.mode==='mirror'?'Tap either numbered arrow. Both partners must have a clear exit.':level.mode==='ice'?'Tap an ice shell to reveal its marked paths. Free them to crack the ice.':'';}
+function maybeShowBombTutorial(){
+ try{if(localStorage.getItem(BOMB_TUTORIAL_KEY)==='1')return;}catch{return;}
+ showBombTutorial();
+}
+function showBombTutorial(){
+ openModal('bomb-tutorial',`<div class="bomb-tut-sheet">
+  <span class="eyebrow">NEW MECHANIC · ADVENTURE</span>
+  <h2 id="modalTitle">Meet the Bomb Arrow</h2>
+  <div class="bomb-tut-diagram" aria-hidden="true">
+   <svg viewBox="0 0 300 96">
+    <path d="M22 66H76V30h58" fill="none" stroke="#cb634b" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="142,30 129,21 129,39" fill="#cb634b"/>
+    <circle cx="28" cy="66" r="15" fill="#343342" stroke="#ffe3c1" stroke-width="2"/>
+    <path d="M33 52q2-9 9-6" fill="none" stroke="#cb634b" stroke-width="2" stroke-linecap="round"/>
+    <text x="28" y="70.5" text-anchor="middle" font-size="12" font-weight="800" fill="#fff5df">3</text>
+    <path d="M162 48h26m-7-7 7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" opacity=".5"/>
+    <g transform="translate(206 18)">
+     <rect x="0" y="0" width="76" height="60" rx="14" fill="var(--soft)" stroke="var(--line)"/>
+     <text x="38" y="25" text-anchor="middle" font-size="14" font-weight="800" fill="#cb634b">2 → 1 → 0</text>
+     <text x="38" y="45" text-anchor="middle" font-size="10.5" font-weight="600" fill="#d94e62">−1 ♥ &amp; Reset</text>
+    </g>
+   </svg>
+  </div>
+  <div class="rules bomb-tut-rules">
+   <div class="rule"><span class="rule-number">1</span><div><strong>Watch the countdown</strong><p>The bomb arrow carries a number showing how many moves are left on its fuse.</p></div></div>
+   <div class="rule"><span class="rule-number">2</span><div><strong>Every other arrow ticks −1</strong><p>Each time you free another arrow, the countdown drops by 1.</p></div></div>
+   <div class="rule"><span class="rule-number">3</span><div><strong>Beat zero — or lose 1 heart</strong><p>Free the bomb arrow to defuse it. If it hits 0 first, you lose 1 heart and the fuse resets.</p></div></div>
+  </div>
+  <button class="primary" id="bombTutDone">Got it — let's play!</button>
+ </div>`);
+ const finish=()=>{try{localStorage.setItem(BOMB_TUTORIAL_KEY,'1');}catch{}closeModal();};
+ $('bombTutDone').onclick=finish;
+}
 function pairBadge(point,label,kind='pair-badge'){
  const badge=svgNode('g',{class:kind,transform:`translate(${point})`,'pointer-events':'none','aria-hidden':'true'});badge.append(svgNode('circle',{r:10}));const text=svgNode('text',{x:0,y:3.3,'text-anchor':'middle'});text.textContent=label;badge.append(text);return badge;
 }
@@ -608,8 +664,8 @@ function previewPair(id){
  const a=entries[0].points[0],b=entries[1].points[0],link=svgNode('path',{d:`M${a} C360,${a[1]} 360,${b[1]} ${b}`,class:'mirror-link'});$('pairLinks').append(link);
  if(!motion.matches)link.animate([{opacity:0},{opacity:.65}],{duration:220,fill:'forwards'});
 }
-function syncAdventureMechanics(previousRemoved=null){
- if(['bomb','gates'].includes(level.mode)){syncHazards(previousRemoved);return;}
+function syncAdventureMechanics(previousRemoved=null,previousCountdown=null){
+ if(['bomb','gates'].includes(level.mode)){syncHazards(previousRemoved,previousCountdown);return;}
  const removed=new Set(run.removed),previous=previousRemoved&&new Set(previousRemoved);$('boardDecor').replaceChildren();$('pairLinks').replaceChildren();
  if(level.mode==='classic'){
   const objective=$('objective');
@@ -658,7 +714,7 @@ function iceBurst(entry){
  const animation=shard.animate([{translate:'0px 0px',rotate:'0deg',opacity:1},{translate:`${Math.cos(angle)*48}px ${Math.sin(angle)*48+12}px`,rotate:`${i*37}deg`,opacity:0}],{duration:620,fill:'forwards',easing:'ease-out'});animation.finished.catch(()=>{}).finally(()=>shard.remove());}
 }
 function showAdventureHow(){
- openModal('adventure-how',`<span class="eyebrow">120 CHALLENGES. FIVE WAYS TO THINK.</span><h2 id="modalTitle">Your next escape.</h2><div class="adventure-help"><div><b>↗</b><strong>Grand Maze</strong><p>Long winding arrows from Level 1. Trace the head's straight exit. A blocked tap costs one heart.</p></div><div><b>⇄</b><strong>Mirror Arrows</strong><p>Match the numbered pair. Tap either arrow and both move in opposite directions. Both exits must be clear. One blocked pair costs one heart.</p></div><div><b>❄</b><strong>Ice Break</strong><p>Tap an ice shell to highlight its marked paths. Release two or three of them to crack the shell. Frozen taps do not cost hearts.</p></div><div><b>◉</b><strong>Bomb Arrow · from Level 7</strong><p>Release the bomb within its successful-move limit, then clear the board. Hints and blocked taps do not spend moves. Undo before the fuse runs out to regain a move.</p></div><div><b>⇆</b><strong>Switch Gates · from Level 10</strong><p>S-marked arrows swap the open A/B gates. Closed-gate taps are harmless. Clear every open gate before releasing the last switch.</p></div></div><p>Levels repeat Maze challenge → Mirror → Ice, with Bomb and Gates alternating in the maze slots from Level 7. Undo restores a whole mirror pair or rebuilds the ice. Your other games keep separate progress.</p><p class="adventure-help-controls">Pinch or use + / − to inspect a crowded board. Three hints per attempt show a legal move. H: hint · U: undo · R: restart.</p><button class="primary" id="adventureGotIt">${view==='home'?'Back to Home':'Back to the puzzle'}</button>`);$('adventureGotIt').onclick=closeModal;
+ openModal('adventure-how',`<span class="eyebrow">120 CHALLENGES. FIVE WAYS TO THINK.</span><h2 id="modalTitle">Your next escape.</h2><div class="adventure-help"><div><b>↗</b><strong>Grand Maze</strong><p>Long winding arrows from Level 1. Trace the head's straight exit. A blocked tap costs one heart.</p></div><div><b>⇄</b><strong>Mirror Arrows</strong><p>Match the numbered pair. Tap either arrow and both move in opposite directions. Both exits must be clear. One blocked pair costs one heart.</p></div><div><b>❄</b><strong>Ice Break</strong><p>Tap an ice shell to highlight its marked paths. Release two or three of them to crack the shell. Frozen taps do not cost hearts.</p></div><div><b>◉</b><strong>Bomb Arrow · from Level 13</strong><p>Each other arrow freed lowers the countdown by 1. Release the bomb before 0 — if it hits 0, you lose 1 heart and the countdown resets.</p></div><div><b>⇆</b><strong>Switch Gates · from Level 10</strong><p>S-marked arrows swap the open A/B gates. Closed-gate taps are harmless. Clear every open gate before releasing the last switch.</p></div></div><p>Levels repeat Maze challenge → Mirror → Ice, with Switch Gates from Level 10 and Bomb Arrow from Level 13. Undo restores a whole mirror pair or rebuilds the ice. Your other games keep separate progress.</p><p class="adventure-help-controls">Pinch or use + / − to inspect a crowded board. Three hints per attempt show a legal move. H: hint · U: undo · R: restart.</p><button class="primary" id="adventureGotIt">${view==='home'?'Back to Home':'Back to the puzzle'}</button>`);$('adventureGotIt').onclick=closeModal;
 }
 
 
@@ -674,8 +730,8 @@ function gateMarker(point,group,open,previousOpen=null){
  if(previousOpen!==null&&previousOpen!==open&&!motion.matches){for(const[door,sign]of [[left,-1],[right,1]])door.animate([{transform:`translateX(${previousOpen?sign*9:0}px)`},{transform:`translateX(${open?sign*9:0}px)`}],{duration:480,easing:'cubic-bezier(.2,.8,.2,1)'});}
  return marker;
 }
-function syncHazards(previousRemoved=null){
- const removed=new Set(run.removed),previous=previousRemoved&&new Set(previousRemoved),bomb=bombState(level,removed),gate=gateState(level,removed),oldGate=previous&&gateState(level,previous),swapped=level.mode==='gates'&&oldGate&&oldGate.phase!==gate.phase;
+function syncHazards(previousRemoved=null,previousCountdown=null){
+ const removed=new Set(run.removed),previous=previousRemoved&&new Set(previousRemoved),bomb=bombState(level,removed,currentBombCountdown(level,run)),gate=gateState(level,removed),oldGate=previous&&gateState(level,previous),swapped=level.mode==='gates'&&oldGate&&oldGate.phase!==gate.phase;
  $('boardDecor').replaceChildren();$('pairLinks').replaceChildren();
  for(const[id,entry]of elements){
   entry.marker?.remove();entry.marker=null;const isBomb=level.mode==='bomb'&&id===level.bombId,gateData=level.mode==='gates'?level.gates.find(g=>g.id===id):null,isSwitch=level.mode==='gates'&&level.switchIds.includes(id),closed=!!gateData&&gateData.group!==gate.phase;
@@ -691,7 +747,7 @@ function syncHazards(previousRemoved=null){
  const header=`<div class="adventure-objective-top"><span class="adventure-emblem ${level.mode}">${ADVENTURE_ICONS[level.mode]}</span><div><strong>${level.name}</strong><small>WORLD ${level.world} · ${level.worldName}</small></div><span class="adventure-difficulty">${level.mechanicIntro?'NEW CHALLENGE':level.difficulty}</span></div>`;
  if(level.mode==='bomb'){
   $('objective').innerHTML=header+`<div class="bomb-status ${bomb.defused?'defused':bomb.remaining<=2?'urgent':''}"><div><strong>${bomb.defused?'A CLEAR WAY FORWARD':'DEFUSE THE MARKED ARROW'}</strong><p id="adventureNote">${adventureInstruction()}</p></div><div id="bombCounter" class="bomb-counter" role="status" aria-label="${bomb.defused?'Bomb defused':`${bomb.remaining} successful move${bomb.remaining===1?'':'s'} left`}"><b>${bomb.defused?'✓':bomb.remaining}</b><span>${bomb.defused?'DEFUSED':'MOVES LEFT'}</span></div></div><div class="adventure-sequence">${sequence}</div>`;
-  if(previous){const old=bombState(level,previous);if(!old.defused&&bomb.defused){tone('defuse');hazardBurst(project(level.arrows.find(a=>a.id===level.bombId).points[0]),'var(--defuse)');say('Bomb defused! Now clear the rest of the maze at your own pace.');}else if(old.remaining!==bomb.remaining&&!motion.matches)$('bombCounter').animate([{transform:'scale(1.2)'},{transform:'scale(1)'}],{duration:300});}
+  if(previous){const old=bombState(level,previous,previousCountdown);if(!old.defused&&bomb.defused){tone('defuse');hazardBurst(project(level.arrows.find(a=>a.id===level.bombId).points[0]),'var(--defuse)');say('Bomb defused! Now clear the rest of the maze at your own pace.');}else if(old.remaining!==bomb.remaining&&!motion.matches)$('bombCounter').animate([{transform:'scale(1.2)'},{transform:'scale(1)'}],{duration:300});}
  }else{
   $('objective').innerHTML=header+`<div class="gate-status" aria-label="Gate states">${['A','B'].map(group=>{const left=level.gates.filter(g=>g.group===group&&!removed.has(g.id)).length,open=group===gate.phase;return `<div class="gate-card ${open?'open':'closed'}" aria-label="Gate ${group}, ${open?'open':'closed'}, ${left} paths remaining"><b>${group}</b><span><strong>${left===0?'CLEARED':open?'OPEN':'CLOSED'}</strong><small>${left} path${left===1?'':'s'} left</small></span><i aria-hidden="true">${open?'↗':'⌑'}</i></div>`;}).join('<span class="gate-swap-symbol" aria-hidden="true">⇄</span>')}</div><div class="switch-count"><span>${gate.switchesLeft} switch${gate.switchesLeft===1?'':'es'} left</span><span>${gate.switchesLeft===1?'Clear open gates before the last switch.':'S-marked arrows swap A and B.'}</span></div><p id="adventureNote" class="gate-note">Closed-gate taps cost no heart. Check each arrow\'s exit too.</p><div class="adventure-sequence">${sequence}</div>`;
   if(swapped){tone('gate');vibrate([10,25,10]);say(`Gate ${gate.phase} is open. ${gate.switchesLeft===1?'Clear the open gates before your last switch.':'Both gate groups have swapped.'}`);if(!motion.matches){$('stage').classList.remove('gates-swapped');void $('stage').offsetWidth;$('stage').classList.add('gates-swapped');document.querySelectorAll('.gate-card').forEach(card=>card.animate([{opacity:.5,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],{duration:400}));}}
@@ -735,8 +791,14 @@ function showColorHow(){
 }
 function selectMode(mode){
  if(view!=='home'||modalType||enteringHomeGame||!campaigns[mode]||mode===selectedMode)return;
- save();pendingHomeStars=0;homeUI.clearEffects();selectedMode=mode;({levels,profile}=campaigns[mode]);try{localStorage.setItem(MODE_SELECTION_KEY,mode);}catch{saveAvailable=false;}
- applySettings();loadLevel(profile.current,false,false);homeUI.render();document.title='Arrow Escape · Choose your game';tone('escape');
+ if(!isDaily)save();pendingHomeStars=0;homeUI.clearEffects();selectedMode=mode;({levels,profile}=campaigns[mode]);try{localStorage.setItem(MODE_SELECTION_KEY,mode);}catch{saveAvailable=false;}
+ const nextOpen=firstUnclearedLevel(profile.results,levels.length);
+ profile.unlocked=Math.max(profile.unlocked,nextOpen);
+ if(!profile.run||profile.run.outcome!=='playing'||profile.results[profile.run.level])profile.current=nextOpen;
+ applySettings();
+ level=levels[Math.min(levels.length,Math.max(1,profile.current))-1];
+ run=profile.run?.level===profile.current?profile.run:newRun(profile.current,profile.settings.challenge);
+ homeUI.render();document.title='Arrow Escape · Choose your game';tone('escape');
 }
 
 function setupEvents(){
@@ -754,7 +816,15 @@ function setupEvents(){
 async function boot(){
  try{const {originalLevels,colorLevels,adventureLevels}=await import('./levels-data.js');levels=originalLevels;
   let storage;try{storage=localStorage;}catch{saveAvailable=false;storage={getItem:()=>null};}campaigns=readCampaigns(storage,{original:levels,color:colorLevels,adventure:adventureLevels});try{const savedMode=storage.getItem(MODE_SELECTION_KEY);if(campaigns[savedMode])selectedMode=savedMode;}catch{}
-  for(const campaign of Object.values(campaigns))campaign.profile.settings={...campaigns.original.profile.settings};({levels,profile}=campaigns[selectedMode]);dailyDate=todayKey();dailyState=readDailyState(storage,dailyDate);applySettings();loadLevel(profile.current,false,false);setupEvents();
+  for(const campaign of Object.values(campaigns))campaign.profile.settings={...campaigns.original.profile.settings};
+  ({levels,profile}=campaigns[selectedMode]);
+  const nextOpen=firstUnclearedLevel(profile.results,levels.length);
+  profile.unlocked=Math.max(profile.unlocked,nextOpen);
+  if(!profile.run||profile.run.outcome!=='playing'||profile.results[profile.run.level])profile.current=nextOpen;
+  dailyDate=todayKey();dailyState=readDailyState(storage,dailyDate);applySettings();
+  level=levels[Math.min(levels.length,Math.max(1,profile.current))-1];
+  run=profile.run?.level===profile.current?profile.run:newRun(profile.current,profile.settings.challenge);
+  setupEvents();
   homeUI=createHomeUI({getState:()=>({profile,levels,run,selectedMode,campaigns}),getDaily:()=>{const key=todayKey();dailyDate=key;dailyState=readDailyState(storage,key);return{dateKey:key,dateLabel:formatDailyDate(key),streak:getDisplayStreak(dailyState,key),bestStreak:dailyState.bestStreak||0,completedToday:isCompletedToday(dailyState,key)};},isVisible:()=>view==='home'&&!modalType&&!enteringHomeGame,onStart:startFromHome,onDaily:startDailyFromHome,onHelp:showHow,onLevels:showLevels,onSettings:showSettings,onSound:toggleSound,onFeature:showFeature,onMode:selectMode,onNote:()=>tone('escape')});
   showHome(false);if(!saveAvailable)$('homeResumeCaption').textContent='Browser saving is unavailable. You can still play.';
   if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});

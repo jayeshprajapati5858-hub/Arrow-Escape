@@ -3,7 +3,7 @@ import {homeSnapshot} from './model.js';
 export function createHomeUI(options){
  const $=id=>document.getElementById(id),reduced=matchMedia('(prefers-reduced-motion: reduce)');let effects=[],tipIndex=0;
  const tips=['Every arrow has a way out.','Trace the arrowhead. Then tap!','One clear path opens another.','Gold is the goal. Find its way out.','Find the key. Open a new path.'];
- const adventureTips=['Bomb at 7. Switch Gates at 10.','Match the number. Check both exits.','Tap an ice shell to reveal its paths.','Defuse first. Then clear the maze.','Pinch to zoom into a crowded maze.'];
+ const adventureTips=['Switch Gates at 10. Bomb at 13.','Match the number. Check both exits.','Tap an ice shell to reveal its paths.','Defuse first. Then clear the maze.','Pinch to zoom into a crowded maze.'];
  const colorTips=['Clear blue. Then yellow. Then red.','B, Y and R mark each color.','A locked-color tap costs no heart.','Check the path ahead of each arrow.','Undo can bring an earlier color back.'];
  function visible(){return options.isVisible()&&!document.hidden;}
  function tip(manual=false){if(!visible())return;tipIndex=(tipIndex+1)%tips.length;$('homeTip').textContent=(options.getState().selectedMode==='adventure'?adventureTips:options.getState().selectedMode==='color'?colorTips:tips)[tipIndex];if(!reduced.matches){$('homeTip').animate([{opacity:0,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],{duration:250});if(manual)$('mascotButton').animate([{transform:'scale(1)'},{transform:'scale(1.06)'},{transform:'scale(1)'}],{duration:350});}if(manual)options.onNote();}

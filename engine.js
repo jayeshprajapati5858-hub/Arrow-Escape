@@ -32,8 +32,8 @@ export function iceState(level,id,removed=new Set()) {
  const keys=level.arrows.find(a=>a.id===id)?.iceKeys||[],missing=keys.filter(key=>!removed.has(key));
  return {total:keys.length,remaining:missing.length,cracks:keys.length-missing.length,missing};
 }
-export function bombState(level,removed=new Set()) {
- const armed=level.mode==='bomb',defused=armed&&removed.has(level.bombId),remaining=armed?Math.max(0,level.bombMoves-removed.size):0;
+export function bombState(level,removed=new Set(),remainingOverride=null) {
+ const armed=level.mode==='bomb',defused=armed&&removed.has(level.bombId),remaining=armed?(Number.isInteger(remainingOverride)?Math.max(0,remainingOverride):Math.max(0,level.bombMoves-removed.size)):0;
  return {armed,defused,remaining,exploded:armed&&!defused&&remaining===0};
 }
 export function gateState(level,removed=new Set()) {

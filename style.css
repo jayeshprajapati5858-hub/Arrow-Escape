@@ -3262,3 +3262,33 @@ body.dark{--gold:#e5bc63;--gold-soft:#393322}.dark .gold-objective{border-color:
   .daily-copy small { font-size: 8.5px; }
   .daily-streak { padding: 2px 7px; font-size: 10px; }
 }
+
+
+/* =========================================================
+   BOMB ARROW FIRST-TIME VISUAL TUTORIAL
+   ========================================================= */
+.bomb-tut-sheet {
+  text-align: center;
+}
+.bomb-tut-diagram {
+  margin: 14px auto 12px;
+  padding: 12px 10px;
+  border-radius: 18px;
+  border: 1px solid rgba(203, 99, 75, 0.24);
+  background: linear-gradient(135deg, rgba(255, 245, 238, 0.92), rgba(255, 250, 246, 0.95));
+}
+.bomb-tut-diagram svg {
+  width: 100%;
+  max-width: 300px;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+.bomb-tut-rules {
+  text-align: left;
+  margin: 10px 0 18px;
+}
+.dark .bomb-tut-diagram {
+  border-color: rgba(239, 170, 141, 0.26);
+  background: linear-gradient(135deg, rgba(64, 46, 44, 0.8), rgba(44, 38, 48, 0.85));
+}
