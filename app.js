@@ -4,12 +4,14 @@ import {direction,collisionDistance,motionRoute,isLocked,blockers,activeColor,CO
 import {newRun,getSafeArrow,move,undo,shouldNudge,rulesFor,progressOf,homeSnapshot,starGain,currentBombCountdown,firstUnclearedLevel} from './model.js';
 import {readCampaigns,writeCampaign,MODE_SELECTION_KEY} from './modes.js';
 import {todayKey,formatDailyDate,getDailyLevel,readDailyState,writeDailyState,getDisplayStreak,isCompletedToday,recordDailyCompletion} from './daily.js';
+import {readAchievements,writeAchievements,hydrateAchievements,recordNoMistakeWin,recordComboValue,recordStreakValue,getBadgeSnapshot} from './achievements.js';
 const $=id=>document.getElementById(id),NS='http://www.w3.org/2000/svg';
 const BOMB_TUTORIAL_KEY='arrow-escape-bomb-tutorial-v1';
 let campaigns,selectedMode='adventure',levels,profile,run,level,busy=false,token=0,scale=1,pan={x:0,y:0},lastFocus,saveAvailable=true,view='home',homeUI=null,enteringHomeGame=false,pendingHomeStars=0,transformRaf=0,gestureResetTimer=0,lastClockText='';
 let modalType='',hinted=null,flashTimer,toastTimer,audioContext,pointStep=28,idleSeconds=0,introAnimations=[],lossRetryTimers=[];
 let comboCount=0,lastEscapeAt=0,comboTimer=0,comboAnim=null,lastBombLoss=false;
 let isDaily=false,dailyDate='',dailyState=null,dailyLevelCache=new Map();
+let achievementsState=null,lastRemainingVal=null,lastWinMeta=null,lastTapPoint=null,recordedWinKey='';
 const travelFrames=new Set(),travelResolvers=new Set();
 const motion=matchMedia('(prefers-reduced-motion: reduce)'),elements=new Map();
 const heart='<svg viewBox="0 0 24 24" class="heart" aria-hidden="true"><path d="M12 21s-9-5.6-9-12a5.1 5.1 0 0 1 9-3.4A5.1 5.1 0 0 1 21 9c0 6.4-9 12-9 12Z"/></svg>';
@@ -42,7 +44,31 @@ function showCombo(count){
  ],{duration:920,easing:'cubic-bezier(.22,.85,.32,1)',fill:'forwards'});
  comboAnim.finished.catch(()=>{}).finally(()=>{if(comboCount===count)el.classList.remove('is-active');});
 }
-function say(text,error=false){clearTimeout(toastTimer);$('message').textContent=text;$('message').classList.toggle('error',error);if(error)toastTimer=setTimeout(()=>say('Look ahead of the arrowhead. Find a clear exit.'),3200);}
+function showToast(text,kind='info'){
+ const stack=$('toastStack');if(!stack)return;
+ const el=document.createElement('div');el.className=`app-toast toast-${kind}`;el.setAttribute('role','status');
+ const icon=kind==='badge'?'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h8v5a4 4 0 0 1-8 0V4Z"/><path d="M8 6H5v2a3 3 0 0 0 3 3m8-5h3v2a3 3 0 0 1-3 3M12 13v4m-4 3h8"/></svg>':'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>';
+ el.innerHTML=`<span class="toast-ic">${icon}</span><span class="toast-text"></span>`;
+ el.querySelector('.toast-text').textContent=text;
+ stack.append(el);
+ if(motion.matches){setTimeout(()=>el.remove(),2400);return;}
+ const anim=el.animate([
+  {opacity:0,transform:'translateY(-10px) scale(0.94)'},
+  {opacity:1,transform:'translateY(0) scale(1)',offset:0.14},
+  {opacity:1,transform:'translateY(0) scale(1)',offset:0.82},
+  {opacity:0,transform:'translateY(-8px) scale(0.96)'}
+ ],{duration:2600,easing:'cubic-bezier(.22,.85,.32,1)',fill:'forwards'});
+ anim.finished.catch(()=>{}).finally(()=>el.remove());
+}
+function persistAchievements(newlyUnlocked=[]){
+ if(!achievementsState)return;
+ writeAchievements(localStorage,achievementsState);
+ if(newlyUnlocked.length){
+  newlyUnlocked.forEach((def,i)=>setTimeout(()=>showToast(`${def.title} unlocked`,'badge'),i*360));
+  homeUI?.render(0);
+ }
+}
+function say(text,error=false){clearTimeout(toastTimer);const el=$('message');if(!el)return;el.textContent=text;el.classList.toggle('error',error);if(error)toastTimer=setTimeout(()=>say('Look ahead of the arrowhead. Find a clear exit.'),3200);}
 function vibrate(pattern){if(profile.settings.haptic&&navigator.vibrate)navigator.vibrate(pattern);}
 function tone(kind,comboStep=1){
  if(!profile.settings.sound)return;
@@ -51,52 +77,57 @@ function tone(kind,comboStep=1){
  const notes=kind==='boom'?[110,65]:kind==='defuse'?[660,880,1046]:kind==='gate'?[330,440,660]:kind==='win'?[523,659,784]:kind==='ice'?[720,1120,1480]:kind==='unlock'?[440,660,880]:kind==='blocked'?[155,130]:[420,560];
  notes.forEach((hz,i)=>{const o=audioContext.createOscillator(),g=audioContext.createGain();o.type='sine';o.frequency.value=hz*pitchMult;g.gain.setValueAtTime(0,now+i*.085);g.gain.linearRampToValueAtTime(.045,now+i*.085+.012);g.gain.exponentialRampToValueAtTime(.001,now+i*.085+.14);o.connect(g);g.connect(audioContext.destination);o.start(now+i*.085);o.stop(now+i*.085+.15);});}catch{}
 }
-function applySettings(){document.body.classList.toggle('dark',profile.settings.dark);$('dotGrid').setAttribute('display',profile.settings.dots?'block':'none');$('sound').setAttribute('aria-pressed',String(profile.settings.sound));$('sound').setAttribute('aria-label',`Turn sound ${profile.settings.sound?'off':'on'}`);$('sound').innerHTML=profile.settings.sound?'<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5m4 3a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></svg>':'<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5m5 4 5 6m0-6-5 6"/></svg>';document.querySelector('meta[name="theme-color"]').content=profile.settings.dark?'#171a20':'#fafaf8';homeUI?.syncSound();}
+function applySettings(){document.body.classList.toggle('dark',profile.settings.dark);$('dotGrid').setAttribute('display',profile.settings.dots?'block':'none');if($('clock'))$('clock').hidden=profile.settings.showTimer===false;document.querySelector('meta[name="theme-color"]').content=profile.settings.dark?'#181629':'#FAF8F2';homeUI?.syncSound();}
 function drawHead(node,p,d){const [x,y]=p,[dx,dy]=d,px=-dy,py=dx;node.setAttribute('points',`${x+dx*3},${y+dy*3} ${x-dx*12+px*7},${y-dy*12+py*7} ${x-dx*12-px*7},${y-dy*12-py*7}`);}
 function renderBoard(){
  $('paths').replaceChildren();$('boardDecor').replaceChildren();$('pairLinks').replaceChildren();elements.clear();pointStep=616/(level.size-1);document.querySelector('#dots').setAttribute('width',pointStep);document.querySelector('#dots').setAttribute('height',pointStep);document.querySelector('#dots').setAttribute('x',52);document.querySelector('#dots').setAttribute('y',52);
- for(const a of level.arrows){if(run.removed.includes(a.id))continue;const points=a.points.map(project),d=direction(a),g=svgNode('g',{'class':'arrow','data-arrow':a.id,tabindex:'0',role:'button','aria-label':`Arrow ${Number(a.id.slice(1))+1}, points ${d[0]===1?'right':d[0]===-1?'left':d[1]===1?'down':'up'}. Press Enter to release.`});
- const hit=svgNode('path',{'class':'hit',d:pathD(points)}),line=svgNode('path',{'class':'line',d:pathD(points)}),head=svgNode('polygon',{'class':'arrowhead'});drawHead(head,points.at(-1),d);g.append(hit,line,head);g.addEventListener('click',e=>{if(e.detail===0)attempt(a.id);});g.addEventListener('pointerenter',()=>previewPair(a.id));g.addEventListener('pointerleave',()=>previewPair(null));g.addEventListener('focus',()=>previewPair(a.id));g.addEventListener('blur',()=>previewPair(null));$('paths').append(g);elements.set(a.id,{g,line,head,points,baseLabel:g.getAttribute('aria-label'),marker:null});}
+ for(const a of level.arrows){if(run.removed.includes(a.id))continue;const points=a.points.map(project),d=direction(a),g=svgNode('g',{'class':'arrow','data-arrow':a.id,'aria-label':`Arrow ${Number(a.id.slice(1))+1}, points ${d[0]===1?'right':d[0]===-1?'left':d[1]===1?'down':'up'}.`});
+ const hit=svgNode('path',{'class':'hit',d:pathD(points)}),line=svgNode('path',{'class':'line',d:pathD(points)}),head=svgNode('polygon',{'class':'arrowhead'});drawHead(head,points.at(-1),d);g.append(hit,line,head);g.addEventListener('pointerenter',()=>previewPair(a.id));g.addEventListener('pointerleave',()=>previewPair(null));$('paths').append(g);elements.set(a.id,{g,line,head,points,baseLabel:g.getAttribute('aria-label'),marker:null});}
  syncMechanics();
 }
 function updateStatus(deferHearts=false){
- const count=level.arrows.length-run.removed.length;$('remaining').textContent=level.mode==='mirror'?count/2:count;$('remainingUnit').textContent=level.mode==='mirror'?'pairs':'arrows';
+ const count=level.arrows.length-run.removed.length,displayCount=level.mode==='mirror'?count/2:count;
+ const remEl=$('remaining');
+ if(remEl){
+  remEl.textContent=displayCount;
+  if(lastRemainingVal!==null&&displayCount<lastRemainingVal&&!motion.matches){
+   remEl.animate([{transform:'scale(1.36) translateY(-2px)',color:'#D4A84F'},{transform:'scale(1) translateY(0)'}],{duration:300,easing:'cubic-bezier(.22,.85,.32,1)'});
+   $('remainingPill')?.animate([{borderColor:'rgba(212,168,79,0.75)',boxShadow:'0 0 0 3px rgba(212,168,79,0.18)'},{borderColor:'',boxShadow:''}],{duration:420,easing:'ease-out'});
+  }
+  lastRemainingVal=displayCount;
+ }
+ if($('remainingUnit'))$('remainingUnit').textContent=level.mode==='mirror'?'pairs':'arrows';
  if(!deferHearts){$('hearts').innerHTML=heart.repeat(3);[...$('hearts').children].forEach((h,i)=>h.classList.toggle('lost',i>=run.lives));$('hearts').setAttribute('aria-label',`${run.lives} lives remaining`);}
- $('hintCount').textContent=run.hints;$('hint').disabled=run.hints===0||run.outcome!=='playing'||busy;$('undo').disabled=run.history.length===0||run.outcome!=='playing'||busy;
- const progress=progressOf(level,run);$('progress').style.width=`${progress}%`;document.querySelector('.progress-track').setAttribute('aria-valuenow',progress);updateClock();
+ $('hintCount').textContent=run.hints;$('hint').disabled=run.hints===0||run.outcome!=='playing'||busy;if($('undo'))$('undo').disabled=run.history.length===0||run.outcome!=='playing'||busy;
+ const progress=progressOf(level,run);if($('progress'))$('progress').style.width=`${progress}%`;document.querySelector('.progress-track')?.setAttribute('aria-valuenow',progress);updateClock();
 }
-function updateClock(){const remaining=run.timed?Math.max(0,timeLimit()-run.elapsed):run.elapsed,text=fmt(remaining);if(text!==lastClockText){$('clock').textContent=text;lastClockText=text;}$('clock').style.color=run.timed&&remaining<30?'var(--heart)':'';}
+function updateClock(){const c=$('clock');if(!c)return;c.hidden=profile.settings.showTimer===false;if(c.hidden)return;const remaining=run.timed?Math.max(0,timeLimit()-run.elapsed):run.elapsed,text=fmt(remaining);if(text!==lastClockText){c.textContent=text;lastClockText=text;}c.style.color=run.timed&&remaining<30?'var(--heart)':'';}
 function loadDaily(restart=false,present=true){
- token++;cancelTravel();introAnimations.forEach(a=>a.cancel());introAnimations=[];busy=false;clearTimeout(flashTimer);hinted=null;resetCombo();interaction();
+ token++;cancelTravel();introAnimations.forEach(a=>a.cancel());introAnimations=[];busy=false;clearTimeout(flashTimer);hinted=null;lastRemainingVal=null;lastWinMeta=null;recordedWinKey='';lastClockText='';resetCombo();interaction();
  dailyDate=todayKey();dailyState=readDailyState(localStorage,dailyDate);level=ensureDailyLevel(dailyDate);
  const saved=dailyState.todayRun?.date===dailyDate?dailyState.todayRun.run:null;
  run=!restart&&saved&&Array.isArray(saved.removed)&&saved.outcome==='playing'?saved:newRun(1,profile.settings.challenge,'current');
  $('app').classList.remove('color-game','adventure-game','mirror-game','ice-game','bomb-game','gates-game');
  $('app').classList.add('maze-game');
- $('chapter').hidden=false;
- $('chapter').textContent=isCompletedToday(dailyState,dailyDate)?'DAILY · DONE':'DAILY CHALLENGE';
- $('clockLabel').hidden=!run.timed;
- $('levelNumber').textContent=formatDailyDate(dailyDate);
- $('gameFootnote').textContent='Same puzzle for every player today.';
- document.title=`Daily Challenge · ${formatDailyDate(dailyDate)} · Arrow Escape`;
+ if($('levelTitle'))$('levelTitle').textContent=formatDailyDate(dailyDate);
+ document.title=`${formatDailyDate(dailyDate)} · Arrow Escape`;
  resetZoom();renderBoard();updateStatus();save();
  say(run.removed.length?'Welcome back to today\'s Daily Challenge.':'Same solvable maze for everyone today. Find your way out.');
  if(present){animateIntro();syncGuide();if(run.outcome==='won')showWin(false);else if(run.outcome==='lost')showLoss();}
 }
 function loadLevel(number,restart=false,present=true){
  if(isDaily){loadDaily(restart,present);return;}
- token++;cancelTravel();introAnimations.forEach(a=>a.cancel());introAnimations=[];busy=false;clearTimeout(flashTimer);hinted=null;lastBombLoss=false;resetCombo();interaction();profile.current=number;level=levels[number-1];
+ token++;cancelTravel();introAnimations.forEach(a=>a.cancel());introAnimations=[];busy=false;clearTimeout(flashTimer);hinted=null;lastBombLoss=false;lastRemainingVal=null;lastWinMeta=null;recordedWinKey='';lastClockText='';resetCombo();interaction();profile.current=number;level=levels[number-1];
  run=!restart&&profile.run?.level===number?profile.run:newRun(number,profile.settings.challenge);level=rulesFor(level,run);
  const plainMaze=selectedMode==='adventure'&&level.mode==='classic';
  $('app').classList.toggle('maze-game',plainMaze);
- $('chapter').hidden=plainMaze;
- $('clockLabel').hidden=!run.timed;
- $('levelNumber').textContent=number;$('gameFootnote').textContent='A little focus. A clear way out.';$('app').classList.toggle('color-game',selectedMode==='color');$('app').classList.toggle('adventure-game',selectedMode==='adventure');$('app').classList.toggle('mirror-game',level.mode==='mirror');$('app').classList.toggle('ice-game',level.mode==='ice');$('app').classList.toggle('bomb-game',level.mode==='bomb');$('app').classList.toggle('gates-game',level.mode==='gates');$('chapter').textContent=selectedMode==='adventure'?`${level.name.toUpperCase()}`:level.mode==='color'?'COLOR ORDER':level.mode==='golden'?'GOLDEN ARROW':level.mode==='keys'?'KEY & LOCK':level.name.toUpperCase();document.title=`Level ${number} · Arrow Escape`;resetZoom();renderBoard();updateStatus();save();
+ if($('levelTitle'))$('levelTitle').textContent=`Level ${number}`;
+ $('app').classList.toggle('color-game',selectedMode==='color');$('app').classList.toggle('adventure-game',selectedMode==='adventure');$('app').classList.toggle('mirror-game',level.mode==='mirror');$('app').classList.toggle('ice-game',level.mode==='ice');$('app').classList.toggle('bomb-game',level.mode==='bomb');$('app').classList.toggle('gates-game',level.mode==='gates');document.title=`Level ${number} · Arrow Escape`;resetZoom();renderBoard();updateStatus();save();
  say(selectedMode==='adventure'?adventureInstruction():level.mode==='color'?colorInstruction():level.mode==='golden'?'Clear a path, then free the gold arrow. That is your goal.':level.mode==='keys'?'Find the key arrow. Release it to open the locked path.':run.rules==='classic'&&levels[number-1].mode?'Your saved attempt keeps its original rules. Restart to try the new challenge.':run.removed.length?'Welcome back. Your path is waiting.':level.shape?`A new ${level.shape} to untangle. One arrow at a time.`:'Tap a clear arrow. Let it find its way out.');
   if(present&&view==='game')analytics.levelStart({game_mode:selectedMode,level_number:number,level_name:level.name,puzzle_type:level.mode||'classic'});
   if(present){animateIntro();syncGuide();if(run.outcome==='won')showWin(false);else if(run.outcome==='lost')showLoss();else if(view==='game'&&selectedMode==='adventure'&&level.mode==='bomb'&&!modalType)maybeShowBombTutorial();}else if(run.outcome==='won')recordWin();
 }
-function clearHighlight(){clearTimeout(flashTimer);hinted=null;for(const{g}of elements.values())g.classList.remove('hinted','guided','blocked','obstacle','ice-trigger','pair-preview','gate-needed','switch-hint');$('guidance').replaceChildren();$('pairLinks').replaceChildren();$('coach').hidden=true;}
+function clearHighlight(){clearTimeout(flashTimer);hinted=null;for(const{g}of elements.values())g.classList.remove('hinted','guided','blocked','obstacle','ice-trigger','pair-preview','gate-needed','switch-hint');$('guidance').replaceChildren();$('pairLinks').replaceChildren();if($('coach'))$('coach').hidden=true;}
 async function attempt(id){
  if(view!=='game'||busy||modalType||run.outcome!=='playing')return;const a=level.arrows.find(a=>a.id===id);if(!a)return;
  const guided=level.tutorial&&profile.guideSteps<2;unlockAudio();interaction();introAnimations.forEach(animation=>animation.cancel());introAnimations=[];clearHighlight();
@@ -126,6 +157,8 @@ async function attempt(id){
  comboCount=lastEscapeAt&&now-lastEscapeAt<=3000?comboCount+1:1;
  lastEscapeAt=now;
  clearTimeout(comboTimer);comboTimer=setTimeout(()=>{comboCount=0;lastEscapeAt=0;},3100);
+ if(achievementsState){const res=recordComboValue(achievementsState,comboCount);achievementsState=res.state;if(res.newlyUnlocked.length)persistAchievements(res.newlyUnlocked);}
+ if(lastTapPoint)spawnTapRipple(lastTapPoint.x,lastTapPoint.y);
  updateStatus();tone('escape',comboCount);vibrate(9);group.forEach(key=>positivePulse(level.arrows.find(arrow=>arrow.id===key)));
  if(comboCount>=2)showCombo(comboCount);
  say(level.mode==='mirror'?'In sync. Two paths, one escape.':profile.guideSteps===2&&guided?'You have got it! Now find the other clear paths.':run.removed.length%5===0?`${run.removed.length} arrows set free. Keep the flow going.`:'Nice! One clear path opens another.');
@@ -133,10 +166,53 @@ async function attempt(id){
  busy=false;updateStatus();syncMechanics(a.id===level.keyId&&level.mode==='keys',previousColor,previousRemoved,previousCountdown);syncGuide();
  if(run.outcome==='won')showWin(true);else if(run.outcome==='lost'){showLoss();}else save();
 }
+function spawnTapRipple(clientX,clientY){
+ if(motion.matches)return;const stage=$('stage');if(!stage)return;
+ const rect=stage.getBoundingClientRect();
+ const ripple=document.createElement('i');ripple.className='escape-tap-ripple';
+ ripple.style.left=`${clientX-rect.left}px`;ripple.style.top=`${clientY-rect.top}px`;
+ stage.append(ripple);
+ const anim=ripple.animate([
+  {transform:'translate(-50%,-50%) scale(0.28)',opacity:0.65},
+  {transform:'translate(-50%,-50%) scale(2.4)',opacity:0}
+ ],{duration:440,easing:'cubic-bezier(.2,.75,.25,1)',fill:'forwards'});
+ anim.finished.catch(()=>{}).finally(()=>ripple.remove());
+}
+function spawnGoldSparks(entry,d){
+ if(motion.matches||!entry)return;
+ const[x,y]=entry.points.at(-1),layer=$('paths');if(!layer)return;
+ const colors=['#D4A84F','#F2D388','#FFF4D2'];
+ const count=6;
+ for(let i=0;i<count;i++){
+  const spread=((i/(count-1))-0.5)*1.85;
+  const baseAngle=Math.atan2(d[1],d[0])+spread+(Math.random()-0.5)*0.22;
+  const dist=22+Math.random()*34;
+  const size=2.4+Math.random()*2.6;
+  const spark=svgNode('path',{d:`M0,${-size} L${size*0.42},${-size*0.42} L${size},0 L${size*0.42},${size*0.42} L0,${size} L${-size*0.42},${size*0.42} L${-size},0 L${-size*0.42},${-size*0.42} Z`,class:'gold-spark',fill:colors[i%colors.length],'pointer-events':'none'});
+  layer.append(spark);
+  const anim=spark.animate([
+   {transform:`translate(${x}px,${y}px) scale(0.4) rotate(0deg)`,opacity:0.95},
+   {transform:`translate(${x+Math.cos(baseAngle)*dist*0.6}px,${y+Math.sin(baseAngle)*dist*0.6}px) scale(1.1) rotate(40deg)`,opacity:0.85,offset:0.42},
+   {transform:`translate(${x+Math.cos(baseAngle)*dist}px,${y+Math.sin(baseAngle)*dist}px) scale(0.15) rotate(85deg)`,opacity:0}
+  ],{duration:420+Math.random()*160,easing:'cubic-bezier(.16,.84,.3,1)',fill:'forwards'});
+  anim.finished.catch(()=>{}).finally(()=>spark.remove());
+ }
+}
 function animateEscape(a){
  const entry=elements.get(a.id);if(!entry)return Promise.resolve();entry.g.classList.add('departing');entry.g.setAttribute('aria-hidden','true');entry.g.setAttribute('tabindex','-1');
  const d=direction(a),last=entry.points.at(-1),exit=d[0]===1?760-last[0]:d[0]===-1?last[0]+40:d[1]===1?760-last[1]:last[1]+40;
- if(!motion.matches){const trail=svgNode('path',{d:pathD(entry.points),class:'escape-trail'});if(level.mode==='golden'&&a.id===level.goalId)trail.style.stroke='var(--gold)';if(level.mode==='color')trail.style.stroke=`var(--color-${a.color})`;if(level.mode==='mirror')trail.style.stroke='var(--mirror)';if(level.mode==='bomb'&&a.id===level.bombId)trail.style.stroke='var(--bomb)';$('paths').prepend(trail);const anim=trail.animate([{opacity:.2},{opacity:0}],{duration:650,fill:'forwards'});anim.finished.catch(()=>{}).finally(()=>trail.remove());}
+ if(!motion.matches){
+  const glow=svgNode('path',{d:pathD(entry.points),class:'escape-trail-glow','pointer-events':'none'});
+  const trail=svgNode('path',{d:pathD(entry.points),class:'escape-trail','pointer-events':'none'});
+  const accent=level.mode==='golden'&&a.id===level.goalId?'var(--gold)':level.mode==='color'?`var(--color-${a.color})`:level.mode==='mirror'?'var(--mirror)':level.mode==='bomb'&&a.id===level.bombId?'var(--bomb)':'#D4A84F';
+  glow.style.stroke=accent;trail.style.stroke=accent;
+  $('paths').prepend(glow,trail);
+  const gAnim=glow.animate([{opacity:0.32},{opacity:0}],{duration:540,easing:'ease-out',fill:'forwards'});
+  const tAnim=trail.animate([{opacity:0.55},{opacity:0}],{duration:460,easing:'ease-out',fill:'forwards'});
+  gAnim.finished.catch(()=>{}).finally(()=>glow.remove());
+  tAnim.finished.catch(()=>{}).finally(()=>trail.remove());
+  spawnGoldSparks(entry,d);
+ }
  const route=motionRoute(entry.points,d);return animateTravel(a,route.length+exit,false);
 }
 function animateBump(a,impact){const distance=collisionDistance(a,level.arrows,new Set(run.removed))*pointStep;return animateTravel(a,Math.max(0,distance-13),true,impact);}
@@ -161,13 +237,42 @@ function useHint(){
 }
 function doUndo(){if(view!=='game'||busy||run.outcome!=='playing'||!run.history.length)return;interaction();clearHighlight();run=undo(run,level);renderBoard();updateStatus();syncGuide();save();say('One step back. A fresh perspective.');}
 function recordWin(){
+ const winKey=isDaily?`daily:${dailyDate}`:`${selectedMode}:${run.level}`;
+ if(recordedWinKey===winKey&&lastWinMeta?.key===winKey)return;
  const stars=Math.max(1,3-run.mistakes);
- if(isDaily){dailyState=recordDailyCompletion(dailyState||readDailyState(localStorage,dailyDate),dailyDate,{stars,elapsed:run.elapsed,mistakes:run.mistakes});dailyState.todayRun=null;if(!writeDailyState(localStorage,dailyState))saveAvailable=false;return;}
- const old=profile.results[run.level];pendingHomeStars+=starGain(old?.stars,stars);profile.results[run.level]={stars:Math.max(old?.stars||0,stars),elapsed:old?Math.min(old.elapsed,run.elapsed):run.elapsed};
+ if(isDaily){
+  const curDaily=dailyState||readDailyState(localStorage,dailyDate);
+  const prevBest=curDaily.lastResult?.date===dailyDate&&Number.isFinite(curDaily.lastResult.elapsed)&&curDaily.lastResult.elapsed>0?curDaily.lastResult.elapsed:undefined;
+  const isNewBest=prevBest===undefined||run.elapsed<prevBest-0.05;
+  const bestElapsed=prevBest===undefined?run.elapsed:Math.min(prevBest,run.elapsed);
+  dailyState=recordDailyCompletion(curDaily,dailyDate,{stars,elapsed:run.elapsed,mistakes:run.mistakes});
+  dailyState.todayRun=null;
+  if(!writeDailyState(localStorage,dailyState))saveAvailable=false;
+  recordedWinKey=winKey;
+  lastWinMeta={key:winKey,elapsed:run.elapsed,bestElapsed,isNewBest,stars,mistakes:run.mistakes,lives:run.lives};
+  if(achievementsState){
+   const unlocked=[];
+   if(run.mistakes===0){const r1=recordNoMistakeWin(achievementsState);achievementsState=r1.state;unlocked.push(...r1.newlyUnlocked);}
+   const r2=recordStreakValue(achievementsState,Math.max(dailyState.bestStreak||0,dailyState.streak||0));achievementsState=r2.state;unlocked.push(...r2.newlyUnlocked);
+   persistAchievements(unlocked);
+  }
+  return;
+ }
+ const old=profile.results[run.level];
+ const prevBest=old&&Number.isFinite(old.elapsed)&&old.elapsed>0?old.elapsed:undefined;
+ const isNewBest=prevBest===undefined||run.elapsed<prevBest-0.05;
+ const bestElapsed=prevBest===undefined?run.elapsed:Math.min(prevBest,run.elapsed);
+ pendingHomeStars+=starGain(old?.stars,stars);
+ profile.results[run.level]={stars:Math.max(old?.stars||0,stars),elapsed:old?Math.min(old.elapsed,run.elapsed):run.elapsed};
  const nextOpen=firstUnclearedLevel(profile.results,levels.length);
  profile.unlocked=Math.max(profile.unlocked,nextOpen,Math.min(levels.length,run.level+1));
  profile.current=nextOpen;
+ recordedWinKey=winKey;
+ lastWinMeta={key:winKey,elapsed:run.elapsed,bestElapsed,isNewBest,stars,mistakes:run.mistakes,lives:run.lives};
  save();
+ if(achievementsState&&run.mistakes===0){
+  const r=recordNoMistakeWin(achievementsState);achievementsState=r.state;persistAchievements(r.newlyUnlocked);
+ }
  homeUI?.render(0);
 }
 function clearLossTimers(){lossRetryTimers.forEach(id=>clearTimeout(id));lossRetryTimers=[];}
@@ -175,80 +280,94 @@ function openModal(type,html,wide=false){clearLossTimers();interaction();lastFoc
 function closeModal(){if(modalType==='win'||modalType==='loss')return;clearLossTimers();interaction();$('modal').hidden=true;$('modal').classList.remove('is-settings-sheet','is-level-map','is-loss-dialog','is-win-dialog');modalType='';syncScreenInert();lastFocus?.focus?.();}
 function dismissResult(){clearLossTimers();modalType='';$('modal').hidden=true;$('modal').classList.remove('is-settings-sheet','is-level-map','is-loss-dialog','is-win-dialog');syncScreenInert();}
 function confetti(){if(motion.matches)return;const colors=['#f2b93b','#7c60f4','#34b891','#f26689','#4ca4f4'];for(let i=0;i<30;i++){const n=document.createElement('i');n.className='confetti';n.style.left=`${12+Math.random()*76}%`;n.style.background=colors[i%colors.length];n.style.borderRadius=i%3===0?'50%':'2px';n.style.animationDelay=`${Math.random()*.42}s`;document.body.append(n);setTimeout(()=>n.remove(),2300);}}
-function winNextPreview(final){
- if(final)return {title:'Campaign complete',desc:`All ${levels.length} puzzles cleared. Chase three stars on any level!`,icon:'★',kind:'golden'};
+const MECHANIC_PREVIEW_SVGS={
+ bomb:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="14" r="6.5"/><path d="M15 9l2.4-2.4M18 3.5v1.8M20.5 6h-1.8M19.8 3.8l-1 1"/></svg>',
+ mirror:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16" stroke-dasharray="2.5 2.5"/><path d="M4.5 9.5L8 12l-3.5 2.5M19.5 9.5L16 12l3.5 2.5"/></svg>',
+ ice:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9M9.5 5.2L12 7.5l2.5-2.3M9.5 18.8L12 16.5l2.5 2.3"/></svg>'
+};
+function nextMechanicPreview(final){
+ if(isDaily||final)return null;
  const next=levels[run.level];
- if(selectedMode==='adventure'&&next){
-  const desc=next.mode==='bomb'?'Defuse the bomb before its move counter runs out.':next.mode==='gates'?'Release a switch to swap the open gates.':next.mode==='mirror'?'Two arrows. Both exits must be clear.':next.mode==='ice'?'Release marked paths to crack the ice.':'A larger maze. Find its hidden order.';
-  return {title:`Next: ${next.name}`,desc,icon:ADVENTURE_ICONS[next.mode]||'↗',kind:next.mode||'classic'};
+ if(!next||!['bomb','mirror','ice'].includes(next.mode))return null;
+ const meta={
+  bomb:{title:'Next: Bomb Arrow',desc:'Defuse the fuse before its counter hits 0.',icon:MECHANIC_PREVIEW_SVGS.bomb,kind:'bomb'},
+  mirror:{title:'Next: Mirror Arrows',desc:'Two linked arrows. Both exits must be clear.',icon:MECHANIC_PREVIEW_SVGS.mirror,kind:'mirror'},
+  ice:{title:'Next: Ice Break',desc:'Free marked paths to crack the ice shell.',icon:MECHANIC_PREVIEW_SVGS.ice,kind:'ice'}
+ };
+ return meta[next.mode];
+}
+function buildDailyShareText(meta){
+ const dateLabel=formatDailyDate(dailyDate);
+ const stars=meta?.stars??Math.max(1,3-run.mistakes);
+ const lives=Math.max(0,Math.min(3,meta?.lives??run.lives));
+ const elapsed=meta?.elapsed??run.elapsed;
+ const starRow='⭐'.repeat(stars)+'☆'.repeat(Math.max(0,3-stars));
+ const heartRow='❤️'.repeat(lives)+'🤍'.repeat(Math.max(0,3-lives));
+ const url=window.location.origin+window.location.pathname;
+ return `Arrow Escape · ${dateLabel}\n${starRow}\n${heartRow}  ⏱ ${fmt(elapsed)}\n${url}`;
+}
+async function shareDailyResult(meta,btn){
+ const text=buildDailyShareText(meta);
+ try{
+  if(navigator.share){
+   await navigator.share({title:'Arrow Escape · Daily Challenge',text});
+   return;
+  }
+ }catch(err){
+  if(err?.name==='AbortError')return;
  }
- if(level.mode==='golden')return {title:'Golden arrow freed',desc:'You found its way out!',icon:'★',kind:'golden'};
- if(next?.mode==='golden')return {title:'Next: Golden Arrow',desc:'Find a clear way out for the golden arrow.',icon:'★',kind:'golden'};
- if(next?.mode==='keys')return {title:'Next: Key & Lock',desc:'Find the key and open the locked path.',icon:'⚿',kind:'keys'};
- if(next?.shape)return {title:`Next: ${next.shape[0].toUpperCase()+next.shape.slice(1)} shape`,desc:'A new little world to untangle.',icon:'↗',kind:'classic'};
- return {title:`Next: Level ${run.level+1}`,desc:'A clear mind. A clear board. Ready when you are.',icon:'↗',kind:'classic'};
+ let copied=false;
+ try{
+  if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);copied=true;}
+ }catch{}
+ if(!copied){
+  try{
+   const ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.opacity='0';
+   document.body.append(ta);ta.select();copied=document.execCommand('copy');ta.remove();
+  }catch{}
+ }
+ if(copied){
+  showToast('Result copied to clipboard','ok');
+  if(btn){const label=btn.querySelector('span');if(label){const old=label.textContent;label.textContent='Copied';setTimeout(()=>{if(label.isConnected)label.textContent=old;},1600);}}
+ }else{
+  showToast('Could not share right now','info');
+ }
 }
 function showWin(celebrate){
  if(celebrate&&!isDaily)analytics.levelEnd(true);
  recordWin();
- const stars=Math.max(1,3-run.mistakes);
+ const meta=lastWinMeta||{elapsed:run.elapsed,bestElapsed:run.elapsed,isNewBest:false,stars:Math.max(1,3-run.mistakes),mistakes:run.mistakes,lives:run.lives};
+ const stars=meta.stars;
  const final=!isDaily&&run.level===levels.length;
  const streak=isDaily?getDisplayStreak(dailyState,dailyDate):0;
  const headline=isDaily?'Daily puzzle cleared!':final?'Every path, set free.':level.mode==='golden'?'A golden escape!':level.mode==='keys'?'Unlocked and untangled.':level.mode==='mirror'?'Perfectly in sync.':level.mode==='ice'?'The ice is broken.':level.mode==='bomb'?'Defused and untangled.':level.mode==='gates'?'A perfect switch.':run.mistakes?'A beautiful escape.':'Perfectly untangled.';
- const preview=isDaily?{title:`${streak} day streak`,desc:`Best streak: ${dailyState?.bestStreak||streak} day${(dailyState?.bestStreak||streak)===1?'':'s'}. Come back tomorrow for a new maze!`,icon:'🔥',kind:'golden'}:winNextPreview(final);
+ const preview=nextMechanicPreview(final);
  const isPerfect=stars===3||final||isDaily||level.mode==='golden';
- const starSvg=i=>`<svg viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="winStarGrad${i}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ffe484"/><stop offset="55%" stop-color="#f6b92d"/><stop offset="100%" stop-color="#dc8e10"/></linearGradient></defs><path class="win-star-path" fill="url(#winStarGrad${i})" d="M12 2.4l2.92 5.92 6.53.95-4.73 4.6 1.12 6.5L12 17.3l-5.84 3.07 1.12-6.5-4.73-4.6 6.53-.95L12 2.4Z"/></svg>`;
- const mascotHtml=`<div class="win-mascot-wrap" aria-hidden="true">
-  <svg class="win-mascot" viewBox="0 0 220 154">
-   <defs>
-    <linearGradient id="winMascotBody" x1="0" y1="0" x2="1" y2="1">
-     <stop offset="0%" stop-color="#3f627a"/><stop offset="100%" stop-color="#1b3048"/>
-    </linearGradient>
-    <filter id="winMascotShadow" x="-25%" y="-25%" width="150%" height="160%">
-     <feDropShadow dx="0" dy="6" stdDeviation="4" flood-color="#1f3b52" flood-opacity=".18"/>
-    </filter>
-   </defs>
-   <ellipse class="win-mascot-ground" cx="110" cy="138" rx="46" ry="6"/>
-   <g class="win-sparkles">
-    <path class="win-spark sp-a" d="M46 48l3 7 7 1-5.2 4.6 1.4 7-6.2-3.6-6.2 3.6 1.4-7L36 56l7-1Z"/>
-    <path class="win-spark sp-b" d="M180 34l2.4 5.5 5.6.8-4.2 3.6 1.1 5.6-4.9-2.8-4.9 2.8 1.1-5.6-4.2-3.6 5.6-.8Z"/>
-    <circle class="win-spark-dot sd-a" cx="62" cy="28" r="4"/>
-    <circle class="win-spark-dot sd-b" cx="188" cy="96" r="4.5"/>
-    <circle class="win-spark-dot sd-c" cx="34" cy="98" r="3"/>
-   </g>
-   <g class="win-mascot-actor">
-    <path d="M48 112V60a14 14 0 0 1 14-14h62V26l56 44-56 44V91H86v21a10 10 0 0 1-10 10H58a10 10 0 0 1-10-10Z" fill="url(#winMascotBody)" stroke="#fffdf9" stroke-width="5.5" stroke-linejoin="round" filter="url(#winMascotShadow)"/>
-    <path d="M60 102V62a5 5 0 0 1 5-5h61" fill="none" stroke="#8fb4c8" stroke-width="2.4" stroke-linecap="round" opacity=".42"/>
-    ${isPerfect?'<path class="win-crown" d="M114 38l4-13 9 7 8-10 8 10 9-7 4 13Z"/>':''}
-    <ellipse cx="131" cy="77" rx="5" ry="3" fill="#f3a6b0" opacity=".78"/>
-    <ellipse cx="163" cy="77" rx="4" ry="2.4" fill="#f3a6b0" opacity=".62"/>
-    <path d="M133 65q5.5-7 11 0" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/>
-    <path d="M151 65q5.5-7 11 0" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/>
-    <path d="M140.5 76q7 8.5 14 0" fill="none" stroke="#fffdf9" stroke-width="2.7" stroke-linecap="round"/>
-   </g>
-  </svg>
- </div>`;
- const topLabel=isDaily?`DAILY CHALLENGE · ${formatDailyDate(dailyDate).toUpperCase()}`:final?'ALL LEVELS COMPLETE':`LEVEL ${run.level} COMPLETE`;
- openModal('win',`<div class="result win-dialog${isPerfect?' is-perfect':''}${final?' is-final':''}${level.mode==='golden'?' is-golden':''}">
+ const starSvg=i=>`<svg viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="winStarGrad${i}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f2d68a"/><stop offset="55%" stop-color="#d4a84f"/><stop offset="100%" stop-color="#a87c2a"/></linearGradient></defs><path class="win-star-path" fill="url(#winStarGrad${i})" d="M12 2.4l2.92 5.92 6.53.95-4.73 4.6 1.12 6.5L12 17.3l-5.84 3.07 1.12-6.5-4.73-4.6 6.53-.95L12 2.4Z"/></svg>`;
+ const topLabel=isDaily?`DAILY · ${formatDailyDate(dailyDate).toUpperCase()}`:final?'ALL LEVELS COMPLETE':`LEVEL ${run.level} COMPLETE`;
+ const previewHtml=preview?`<div class="win-next-card win-mechanic-card"><span class="win-next-icon kind-${preview.kind}" aria-hidden="true">${preview.icon}</span><div class="win-next-copy"><strong>${preview.title}</strong><span>${preview.desc}</span></div></div>`:'';
+ const dailyStreakHtml=isDaily?`<p class="win-daily-streak">${streak} day streak · Best ${dailyState?.bestStreak||streak}</p>`:'';
+ const newBestHtml=meta.isNewBest?'<span class="new-best-badge">New Best!</span>':'';
+ const shareBtnHtml=isDaily?`<button class="primary win-share-btn" id="shareDaily" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M16 6l-4-4-4 4M12 2v13"/></svg><span>Share</span></button>`:'';
+ openModal('win',`<div class="result win-dialog win-premium${isPerfect?' is-perfect':''}${final?' is-final':''}">
   <div class="win-top-tag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span>${topLabel}</span></div>
-  ${mascotHtml}
   <h2 id="modalTitle" class="win-title">${headline}</h2>
   <div class="stars win-stars" aria-label="${stars} of 3 stars">${[0,1,2].map(i=>`<span class="result-star win-star ${i===1?'is-center ':''}${i>=stars?'empty':'lit'}" style="--star:${i}">${starSvg(i)}</span>`).join('')}</div>
-  <div class="win-next-card">
-   <span class="win-next-icon kind-${preview.kind}" aria-hidden="true">${preview.icon}</span>
-   <div class="win-next-copy"><strong>${preview.title}</strong><span>${preview.desc}</span></div>
+  ${dailyStreakHtml}
+  <div class="win-time-card">
+   <div class="win-time-col"><span class="win-time-label">TIME</span><strong>${fmt(meta.elapsed)}</strong></div>
+   <div class="win-time-divider" aria-hidden="true"></div>
+   <div class="win-time-col"><span class="win-time-label">BEST ${newBestHtml}</span><strong>${fmt(meta.bestElapsed)}</strong></div>
   </div>
-  <div class="result-stats win-stats">
-   <div class="win-stat stat-time"><span class="win-stat-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.8 1.8"/></svg></span><strong>${fmt(run.elapsed)}</strong><span>Time</span></div>
-   <div class="win-stat stat-freed"><span class="win-stat-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 19 19 5M10 5h9v9"/></svg></span><strong>${run.removed.length}</strong><span>Arrows freed</span></div>
-   <div class="win-stat stat-mistakes ${run.mistakes===0?'is-clean':''}"><span class="win-stat-ic" aria-hidden="true"><svg viewBox="0 0 24 24">${run.mistakes===0?'<path d="M12 3l7 3.2v5.4c0 4.6-3 8.1-7 9.4-4-1.3-7-4.8-7-9.4V6.2L12 3Z"/><path d="M9 12.2l2 2 4-4"/>':'<path d="M12 20.6s-8.4-5.2-8.4-11.2a4.8 4.8 0 0 1 8.4-3.2A4.8 4.8 0 0 1 20.4 9.4c0 6-8.4 11.2-8.4 11.2Z"/>'}</svg></span><strong>${run.mistakes}</strong><span>Mistakes</span></div>
-  </div>
-  <button class="primary win-next-btn" id="nextLevel"><span class="win-btn-text">${isDaily?'Back to Home':final?'Explore your levels':'Next level'}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+  ${previewHtml}
+  ${shareBtnHtml}
+  <button class="${isDaily?'secondary win-after-share':'primary'} win-next-btn" id="nextLevel"><span class="win-btn-text">${isDaily?'Back to Home':final?'Explore your levels':'Next level'}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
   <div class="win-secondary-row">
    <button class="secondary win-mini-btn" id="replay"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg><span>Play again</span></button>
    <button class="secondary win-mini-btn result-home" id="winHome"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10.5 9-7.5 9 7.5M5.5 9.5V20h5v-5.5h3V20h5V9.5"/></svg><span>Home</span></button>
   </div>
  </div>`);
+ if(isDaily&&$('shareDaily'))$('shareDaily').onclick=()=>shareDailyResult(meta,$('shareDaily'));
  $('nextLevel').onclick=()=>{if(isDaily){showHome();return;}dismissResult();if(final)showLevels();else loadLevel(run.level+1,true);};
  $('replay').onclick=()=>{dismissResult();loadLevel(run.level,true);};
  $('winHome').onclick=()=>showHome();
@@ -494,14 +613,37 @@ const SETTING_ICONS={
  haptic:'<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="4" width="10" height="16" rx="2.5"/><path d="M3.5 9v6M20.5 9v6M11 17h2"/></svg>',
  dark:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5Z"/></svg>',
  dots:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="7" r="1.6" fill="currentColor" stroke="none"/><circle cx="17" cy="7" r="1.6" fill="currentColor" stroke="none"/><circle cx="7" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="17" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="7" cy="17" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="17" r="1.6" fill="currentColor" stroke="none"/><circle cx="17" cy="17" r="1.6" fill="currentColor" stroke="none"/></svg>',
- challenge:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.8 1.8M9 2h6M12 2v3"/></svg>'
+ challenge:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.8 1.8M9 2h6M12 2v3"/></svg>',
+ showTimer:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>'
 };
 function isInstalledApp(){return['standalone','fullscreen','minimal-ui'].some(mode=>window.matchMedia(`(display-mode: ${mode})`).matches)||navigator.standalone===true||document.referrer.startsWith('android-app://');}
-function showSettings(){const showInstall=!isInstalledApp();openModal('settings',`<div class="settings-sheet-head"><h2 id="modalTitle">Settings</h2></div><div class="settings-scroll"><div class="settings-list">${[['sound','Gentle sounds','A little note for each escape.'],['haptic','Vibration','A soft tap on supported devices.'],['dark','Dark mode','For your evening puzzles.'],['dots','Guide dots','A subtle grid to help trace each path.'],['challenge','Timer challenge','A countdown, starting on your next attempt.']].map(([id,label,sub])=>`<div class="setting-row setting-card"><span class="setting-icon icon-${id}" aria-hidden="true">${SETTING_ICONS[id]}</span><label for="set-${id}">${label}<small>${sub}</small></label><input id="set-${id}" class="switch" type="checkbox" ${profile.settings[id]?'checked':''} data-setting="${id}"></div>`).join('')}</div><div class="settings-meta"><p>${levels.length} puzzles · No ads · No account needed<br>Progress is saved on this device. Clearing browser data removes it.${saveAvailable?'':'<br><span class="save-warning">Saving is unavailable in this browser session.</span>'}</p>${showInstall?'<button type="button" class="text-link install-settings-link" id="settingsInstallLink">Install Android app</button>':''}</div></div><div class="settings-sheet-foot"><button class="primary settings-done-btn" id="settingsDone">${view==='home'?'Back to Home':'Back to the puzzle'}</button></div>`);document.querySelectorAll('[data-setting]').forEach(n=>n.onchange=()=>{for(const[mode,campaign]of Object.entries(campaigns)){campaign.profile.settings[n.dataset.setting]=n.checked;try{writeCampaign(localStorage,mode,campaign.profile);}catch{saveAvailable=false;}}applySettings();save();if(n.dataset.setting==='sound')tone('escape');});if(showInstall&&$('settingsInstallLink'))$('settingsInstallLink').onclick=()=>$('installGameLink')?.click();$('settingsDone').onclick=closeModal;}
+function showAchievements(){
+ const badges=getBadgeSnapshot(achievementsState||{});
+ const earned=badges.filter(b=>b.isUnlocked).length;
+ openModal('achievements',`<div class="achievements-sheet">
+  <div class="settings-sheet-head"><span class="eyebrow">GOLD BADGES · ${earned} / ${badges.length}</span><h2 id="modalTitle">Achievements</h2></div>
+  <div class="badge-list">
+   ${badges.map(b=>`<div class="badge-card ${b.isUnlocked?'is-unlocked':'is-locked'}">
+    <span class="badge-medal" aria-hidden="true">${b.icon}</span>
+    <div class="badge-copy">
+     <div class="badge-title-row"><strong>${b.title}</strong><span class="badge-state">${b.isUnlocked?'Earned':'Locked'}</span></div>
+     <p>${b.desc}</p>
+     <div class="badge-progress-wrap">
+      <div class="badge-progress-track" role="progressbar" aria-valuenow="${b.pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${b.pct}%"></i></div>
+      <span class="badge-progress-label">${b.label}</span>
+     </div>
+    </div>
+   </div>`).join('')}
+  </div>
+  <button class="primary settings-done-btn" id="badgesDone">${view==='home'?'Back to Home':'Done'}</button>
+ </div>`);
+ $('badgesDone').onclick=closeModal;
+}
+function showSettings(){const showInstall=!isInstalledApp();openModal('settings',`<div class="settings-sheet-head"><h2 id="modalTitle">Settings</h2></div><div class="settings-scroll"><div class="settings-list">${[['sound','Gentle sounds','A little note for each escape.'],['haptic','Vibration','A soft tap on supported devices.'],['dark','Dark mode','For your evening puzzles.'],['dots','Guide dots','A subtle grid to help trace each path.'],['showTimer','Show timer','Display the quiet clock under the title.'],['challenge','Timer challenge','A countdown, starting on your next attempt.']].map(([id,label,sub])=>`<div class="setting-row setting-card"><span class="setting-icon icon-${id}" aria-hidden="true">${SETTING_ICONS[id]}</span><label for="set-${id}">${label}<small>${sub}</small></label><input id="set-${id}" class="switch" type="checkbox" ${profile.settings[id]!==false&&id==='showTimer'||profile.settings[id]?'checked':''} data-setting="${id}"></div>`).join('')}</div><div class="settings-meta"><p>${levels.length} puzzles · No ads · No account needed<br>Progress is saved on this device. Clearing browser data removes it.${saveAvailable?'':'<br><span class="save-warning">Saving is unavailable in this browser session.</span>'}</p>${showInstall?'<button type="button" class="text-link install-settings-link" id="settingsInstallLink">Install Android app</button>':''}</div></div><div class="settings-sheet-foot"><button class="primary settings-done-btn" id="settingsDone">${view==='home'?'Back to Home':'Back to the puzzle'}</button></div>`);document.querySelectorAll('[data-setting]').forEach(n=>n.onchange=()=>{for(const[mode,campaign]of Object.entries(campaigns)){campaign.profile.settings[n.dataset.setting]=n.checked;try{writeCampaign(localStorage,mode,campaign.profile);}catch{saveAvailable=false;}}applySettings();save();if(n.dataset.setting==='sound')tone('escape');});if(showInstall&&$('settingsInstallLink'))$('settingsInstallLink').onclick=()=>$('installGameLink')?.click();$('settingsDone').onclick=closeModal;}
 function showRestart(){if(view!=='game'||busy)return;if(!run.removed.length&&!run.mistakes){loadLevel(run.level,true);return;}openModal('restart',`<span class="eyebrow">A NEW PERSPECTIVE</span><h2 id="modalTitle">Start this puzzle over?</h2><p>Your arrows, hearts and hints will reset. ${isDaily?'Your streak stays saved.':'Completed levels and stars stay saved.'}</p><button class="primary" id="confirmRestart">${isDaily?`Restart ${formatDailyDate(dailyDate)}`:`Restart level ${run.level}`}</button><button class="secondary" id="cancelRestart">Keep going</button>`);$('confirmRestart').onclick=()=>{closeModal();loadLevel(run.level,true);};$('cancelRestart').onclick=closeModal;}
 function beginBoardGesture(){clearTimeout(gestureResetTimer);$('boardWrapper').classList.add('is-transforming');}
 function endBoardGesture(delay=0){clearTimeout(gestureResetTimer);const done=()=>{gestureResetTimer=0;$('boardWrapper').classList.remove('is-transforming');transformBoard(true);};if(delay>0)gestureResetTimer=setTimeout(done,delay);else done();}
-function applyBoardTransform(){transformRaf=0;$('boardWrapper').style.transform=`translate3d(${pan.x}px,${pan.y}px,0) scale(${scale})`;$('zoomReset').textContent=`${Math.round(scale*100)}%`;$('zoomOut').disabled=scale<=1;$('zoomIn').disabled=scale>=2.5;}
+function applyBoardTransform(){transformRaf=0;$('boardWrapper').style.transform=`translate3d(${pan.x}px,${pan.y}px,0) scale(${scale})`;if($('zoomReset'))$('zoomReset').textContent=`${Math.round(scale*100)}%`;if($('zoomOut'))$('zoomOut').disabled=scale<=1;if($('zoomIn'))$('zoomIn').disabled=scale>=2.5;}
 function transformBoard(immediate=false){if(immediate){if(transformRaf){cancelAnimationFrame(transformRaf);transformRaf=0;}applyBoardTransform();return;}if(!transformRaf)transformRaf=requestAnimationFrame(applyBoardTransform);}
 function resetZoom(){scale=1;pan={x:0,y:0};endBoardGesture(0);}
 function zoom(delta){interaction();beginBoardGesture();scale=Math.min(2.5,Math.max(1,Math.round((scale+delta)*100)/100));if(scale===1)pan={x:0,y:0};clampPan();transformBoard();endBoardGesture(180);}
@@ -510,7 +652,7 @@ function nearestArrow(event){
  const matrix=$('board').getScreenCTM();if(!matrix)return null;const point=$('board').createSVGPoint();point.x=event.clientX;point.y=event.clientY;const p=point.matrixTransform(matrix.inverse());let best=null,distance=16/Math.max(.1,Math.hypot(matrix.a,matrix.b));
  for(const[id,entry]of elements){if(entry.g.classList.contains('departing'))continue;for(let i=1;i<entry.points.length;i++){const a=entry.points[i-1],b=entry.points[i],dx=b[0]-a[0],dy=b[1]-a[1],t=Math.max(0,Math.min(1,((p.x-a[0])*dx+(p.y-a[1])*dy)/(dx*dx+dy*dy))),d=Math.hypot(p.x-a[0]-dx*t,p.y-a[1]-dy*t);if(d<distance){distance=d;best=id;}}}return best;
 }
-function setupPointers(){const pointers=new Map();let gesture=null,lastEmptyTap={time:0,x:0,y:0};const stage=$('stage'); stage.addEventListener('pointerdown',e=>{if(e.button!==0)return;interaction();stage.setPointerCapture(e.pointerId);pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});if(pointers.size===1)gesture={start:{x:e.clientX,y:e.clientY},pan:{...pan},arrow:(isDaily||selectedMode==='adventure')?nearestArrow(e):e.target.closest('[data-arrow]')?.dataset.arrow,moved:false,pinched:false};else if(pointers.size===2){const a=[...pointers.values()];lastEmptyTap={time:0,x:0,y:0};beginBoardGesture();gesture={...gesture,distance:Math.hypot(a[0].x-a[1].x,a[0].y-a[1].y),scale,pinched:true,moved:true};}});
+function setupPointers(){const pointers=new Map();let gesture=null,lastEmptyTap={time:0,x:0,y:0};const stage=$('stage'); stage.addEventListener('pointerdown',e=>{if(e.button!==0)return;lastTapPoint={x:e.clientX,y:e.clientY};interaction();stage.setPointerCapture(e.pointerId);pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});if(pointers.size===1)gesture={start:{x:e.clientX,y:e.clientY},pan:{...pan},arrow:(isDaily||selectedMode==='adventure')?nearestArrow(e):e.target.closest('[data-arrow]')?.dataset.arrow,moved:false,pinched:false};else if(pointers.size===2){const a=[...pointers.values()];lastEmptyTap={time:0,x:0,y:0};beginBoardGesture();gesture={...gesture,distance:Math.hypot(a[0].x-a[1].x,a[0].y-a[1].y),scale,pinched:true,moved:true};}});
  stage.addEventListener('pointermove',e=>{if(!pointers.has(e.pointerId)||!gesture)return;pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});if(pointers.size===2){const a=[...pointers.values()],dist=Math.hypot(a[0].x-a[1].x,a[0].y-a[1].y);scale=Math.min(2.5,Math.max(1,gesture.scale*dist/Math.max(gesture.distance,1)));clampPan();transformBoard();}else if(!gesture.pinched){const dx=e.clientX-gesture.start.x,dy=e.clientY-gesture.start.y;if(Math.hypot(dx,dy)>7)gesture.moved=true;if(gesture.moved&&scale>1){beginBoardGesture();pan={x:gesture.pan.x+dx,y:gesture.pan.y+dy};clampPan();transformBoard();}}});
  stage.addEventListener('pointerup',e=>{if(!pointers.has(e.pointerId))return;pointers.delete(e.pointerId);if(!pointers.size){const wasTransform=gesture&&(gesture.pinched||(gesture.moved&&scale>1));if(gesture&&!gesture.moved&&!gesture.pinched){if(gesture.arrow){lastEmptyTap={time:0,x:0,y:0};attempt(gesture.arrow);}else{const now=performance.now();if(now-lastEmptyTap.time<320&&Math.hypot(e.clientX-lastEmptyTap.x,e.clientY-lastEmptyTap.y)<36){resetZoom();lastEmptyTap={time:0,x:0,y:0};}else lastEmptyTap={time:now,x:e.clientX,y:e.clientY};}}if(wasTransform)endBoardGesture(0);gesture=null;}});const cancel=e=>{pointers.delete(e.pointerId);if(gesture)gesture.moved=true;if(!pointers.size){endBoardGesture(0);gesture=null;}};stage.addEventListener('pointercancel',cancel);stage.addEventListener('lostpointercapture',cancel);stage.addEventListener('wheel',e=>{e.preventDefault();zoom(e.deltaY<0?.12:-.12);},{passive:false});
 }
@@ -523,8 +665,8 @@ function mechanicMarker(kind,point){
  g.append(inner);return g;
 }
 function syncMechanics(celebrateUnlock=false,previousColor=null,previousRemoved=null){
- $('objective').classList.remove('adventure-objective');
- if(isDaily){$('objective').hidden=true;$('remainingLabel').textContent='REMAINING';return;}
+ $('objective')?.classList.remove('adventure-objective');
+ if(isDaily){if($('objective'))$('objective').hidden=true;if($('remainingLabel'))$('remainingLabel').textContent='REMAINING';return;}
  if(selectedMode==='adventure'){syncAdventureMechanics(previousRemoved);return;}
  if(level.mode==='color'){syncColorMechanics(previousColor);return;}
  const removed=new Set(run.removed),keys=level.mode==='keys',unlocked=keys&&removed.has(level.keyId);
@@ -537,10 +679,11 @@ function syncMechanics(celebrateUnlock=false,previousColor=null,previousRemoved=
  if(celebrateUnlock){tone('unlock');vibrate([12,25,18]);const lock=level.arrows.find(a=>a.id===level.lockId);say(lock&&!blockers(lock,level.arrows,removed).length?'The lock is open! Its arrow is ready to escape.':'The lock is open! Now clear the remaining paths.');}
 }
 function updateObjective(){
- $('objective').classList.remove('color-objective');
- const gold=level.mode==='golden',keys=level.mode==='keys';$('objective').hidden=!gold&&!keys;$('remainingLabel').textContent=gold?'ON THE BOARD':'REMAINING';if(!gold&&!keys)return;
- const unlocked=keys&&run.removed.includes(level.keyId),lockGone=keys&&run.removed.includes(level.lockId);$('objective').classList.toggle('gold-objective',gold);const signature=`${level.uid}:${level.mode}:${run.outcome}:${unlocked}:${lockGone}`;if($('objective').dataset.state===signature)return;$('objective').dataset.state=signature;
- $('objective').innerHTML=gold?`<span class="objective-symbol" aria-hidden="true">★</span><div><strong>${run.outcome==='won'?'Golden arrow escaped':'Free the golden arrow'}</strong><p>Open its path, then tap gold. Other arrows may stay.</p></div><span class="objective-tag">${level.mechanicIntro?'NEW GOAL':'GOLDEN'}</span>`:`<span class="objective-symbol" aria-hidden="true">${unlocked?'✓':'⚿'}</span><div><strong>${lockGone?'Now clear the board':unlocked?'Key found · lock open':'Find the key · open the lock'}</strong><p>${unlocked?'The padlock arrow is unlocked. Clear every arrow to win.':'Release the key arrow first. Then clear the whole board.'}</p></div><span class="objective-tag">${lockGone?'3 / 3':unlocked?'2 / 3':'1 / 3'}</span>`;
+ const obj=$('objective');if(!obj)return;
+ obj.classList.remove('color-objective');
+ const gold=level.mode==='golden',keys=level.mode==='keys';obj.hidden=!gold&&!keys;if($('remainingLabel'))$('remainingLabel').textContent=gold?'ON THE BOARD':'REMAINING';if(!gold&&!keys)return;
+ const unlocked=keys&&run.removed.includes(level.keyId),lockGone=keys&&run.removed.includes(level.lockId);obj.classList.toggle('gold-objective',gold);const signature=`${level.uid}:${level.mode}:${run.outcome}:${unlocked}:${lockGone}`;if(obj.dataset.state===signature)return;obj.dataset.state=signature;
+ obj.innerHTML=gold?`<span class="objective-symbol" aria-hidden="true">★</span><div><strong>${run.outcome==='won'?'Golden arrow escaped':'Free the golden arrow'}</strong><p>Open its path, then tap gold. Other arrows may stay.</p></div><span class="objective-tag">${level.mechanicIntro?'NEW GOAL':'GOLDEN'}</span>`:`<span class="objective-symbol" aria-hidden="true">${unlocked?'✓':'⚿'}</span><div><strong>${lockGone?'Now clear the board':unlocked?'Key found · lock open':'Find the key · open the lock'}</strong><p>${unlocked?'The padlock arrow is unlocked. Clear every arrow to win.':'Release the key arrow first. Then clear the whole board.'}</p></div><span class="objective-tag">${lockGone?'3 / 3':unlocked?'2 / 3':'1 / 3'}</span>`;
 }
 function lockedNotice(id){
  if(level.mode==='gates'){gateNotice(id);return;}
@@ -556,13 +699,13 @@ function animateIntro(){
  for(const{line,head}of elements.values()){const length=line.getTotalLength(),delay=Math.min(i++*26,450);introAnimations.push(line.animate([{strokeDasharray:`${length}`,strokeDashoffset:length},{strokeDasharray:`${length}`,strokeDashoffset:0}],{duration:480,delay,easing:'ease-out',fill:'backwards'}));introAnimations.push(head.animate([{opacity:0},{opacity:1}],{duration:200,delay:delay+330,fill:'backwards'}));}
 }
 function syncGuide(){
- $('guidance').replaceChildren();for(const{g}of elements.values())g.classList.remove('guided');$('coach').hidden=true;
+ $('guidance').replaceChildren();for(const{g}of elements.values())g.classList.remove('guided');const coach=$('coach');if(coach)coach.hidden=true;
  if(run.outcome!=='playing')return;
- if(!level.tutorial||profile.guideSteps>=2){if(level.shape){$('coach').hidden=false;$('coach').textContent=`${shapeSymbol(level.shape)} ${level.shape[0].toUpperCase()+level.shape.slice(1)} formation`;}return;}
+ if(!level.tutorial||profile.guideSteps>=2){if(level.shape&&coach){coach.hidden=false;coach.textContent=`${shapeSymbol(level.shape)} ${level.shape[0].toUpperCase()+level.shape.slice(1)} formation`;}return;}
  const a=getSafeArrow(level,run),entry=a&&elements.get(a.id);if(!entry)return;entry.g.classList.add('guided');const[x,y]=entry.points.at(-1);
  const ring=svgNode('circle',{cx:x,cy:y,r:24,class:'guide-ring'}),halo=svgNode('circle',{cx:x,cy:y,r:24,class:'guide-halo'});
  const cursor=svgNode('g',{transform:`translate(${x+8},${y+12})`,class:'guide-cursor'});cursor.append(svgNode('path',{d:'M8 34V8a5 5 0 0 1 10 0v15-6a4 4 0 0 1 8 0v7-4a4 4 0 0 1 8 0v7-3a4 4 0 0 1 8 0v15c0 10-6 16-15 16h-3c-6 0-9-3-12-8L1 34a4 4 0 0 1 6-5l6 6',class:'guide-hand'}));$('guidance').append(halo,ring,cursor);
- $('coach').hidden=false;$('coach').textContent=`First steps · ${profile.guideSteps+1} / 2`;say(profile.guideSteps===0?'Tap the glowing arrow. Its way out is clear.':'One more! Tap this clear arrow, then try on your own.');
+ if(coach){coach.hidden=false;coach.textContent=`First steps · ${profile.guideSteps+1} / 2`;}say(profile.guideSteps===0?'Tap the glowing arrow. Its way out is clear.':'One more! Tap this clear arrow, then try on your own.');
 }
 function shapeSymbol(shape){return({heart:'♡',star:'☆',fish:'◁',tree:'♧'})[shape]||'';}
 function positivePulse(a){if(motion.matches)return;const entry=elements.get(a.id);if(!entry)return;const[x,y]=entry.points.at(-1),n=svgNode('circle',{cx:x,cy:y,r:17,class:'positive-pulse',transform:`translate(${x} ${y})`});n.setAttribute('cx','0');n.setAttribute('cy','0');n.style.transformBox='fill-box';n.style.transformOrigin='center';if(level.mode==='color')n.style.stroke=`var(--color-${a.color})`;$('paths').prepend(n);const anim=n.animate([{opacity:.5,transform:`translate(${x}px,${y}px) scale(.75)`},{opacity:0,transform:`translate(${x}px,${y}px) scale(2.1)`}],{duration:430,easing:'ease-out',fill:'forwards'});anim.finished.catch(()=>{}).finally(()=>n.remove());}
@@ -596,7 +739,7 @@ async function startDailyFromHome(){
   enteringHomeGame=false;isDaily=true;view='game';$('homeScreen').hidden=true;$('app').hidden=false;syncScreenInert();
   dailyDate=todayKey();dailyState=readDailyState(localStorage,dailyDate);
   const doneToday=isCompletedToday(dailyState,dailyDate);
-  loadDaily(doneToday,true);$('board').setAttribute('tabindex','-1');$('board').focus();
+  loadDaily(doneToday,true);
  }
 }
 async function startFromHome(number=null,forceRestart=false){
@@ -609,7 +752,7 @@ async function startFromHome(number=null,forceRestart=false){
  try{await homeUI.launch();}finally{
   enteringHomeGame=false;view='game';$('homeScreen').hidden=true;$('app').hidden=false;syncScreenInert();
    analytics.gameStart(selectedMode);
-   const restart=forceRestart||profile.run?.level!==target||profile.run?.outcome!=='playing';loadLevel(target,restart);$('board').setAttribute('tabindex','-1');$('board').focus();
+   const restart=forceRestart||profile.run?.level!==target||profile.run?.outcome!=='playing';loadLevel(target,restart);
  }
 }
 function showFeature(kind){
@@ -669,12 +812,14 @@ function syncAdventureMechanics(previousRemoved=null,previousCountdown=null){
  const removed=new Set(run.removed),previous=previousRemoved&&new Set(previousRemoved);$('boardDecor').replaceChildren();$('pairLinks').replaceChildren();
  if(level.mode==='classic'){
   const objective=$('objective');
-  const showTip=run.level===1&&!profile.results[1]&&!removed.size&&run.outcome==='playing';
-  objective.className='objective-panel';
-  delete objective.dataset.state;
-  objective.hidden=!showTip;
-  objective.textContent=showTip?'Tap an arrow with a clear path.':'';
-  $('gameFootnote').textContent='';
+  if(objective){
+   const showTip=run.level===1&&!profile.results[1]&&!removed.size&&run.outcome==='playing';
+   objective.className='objective-panel';
+   delete objective.dataset.state;
+   objective.hidden=!showTip;
+   objective.textContent=showTip?'Tap an arrow with a clear path.':'';
+  }
+  if($('gameFootnote'))$('gameFootnote').textContent='';
   return;
  }
  if(level.mode==='mirror'){
@@ -699,10 +844,13 @@ function syncAdventureMechanics(previousRemoved=null,previousCountdown=null){
    if(previous&&status.total){const old=iceState(level,id,previous);if(old.remaining>status.remaining){if(status.remaining===0){iceBurst(entry);tone('ice');say('Ice shattered! The arrow is free to move once its exit is clear.');}else{tone('ice');if(!motion.matches)entry.g.animate([{opacity:.5},{opacity:1}],{duration:380});say(`A new crack! ${status.remaining} marked path${status.remaining===1?'':'s'} left for this ice shell.`);}}}
   }
  }
- $('objective').hidden=false;$('objective').className='objective-panel adventure-objective';$('objective').dataset.state='adventure';
- const frozen=level.mode==='ice'?level.arrows.filter(a=>!removed.has(a.id)&&iceState(level,a.id,removed).remaining>0).length:0;
- $('objective').innerHTML=`<div class="adventure-objective-top"><span class="adventure-emblem ${level.mode}">${ADVENTURE_ICONS[level.mode]}</span><div><strong>${level.name}</strong><small>WORLD ${level.world} · ${level.worldName}</small></div><span class="adventure-difficulty">${level.mode==='ice'?`${frozen} frozen`:level.difficulty}</span></div><p id="adventureNote">${adventureInstruction()}</p><div class="adventure-sequence" aria-label="Repeating level order">${[['classic','Grand Maze'],['mirror','Mirror'],['ice','Ice Break']].map(([mode,label])=>`<span class="${mode===level.mode||(mode==='classic'&&['bomb','gates'].includes(level.mode))?'current':''}">${ADVENTURE_ICONS[mode]} ${label}</span>`).join('<i aria-hidden="true">→</i>')}</div>`;
- $('gameFootnote').textContent=`${level.difficulty} · ${levels.length} Adventure levels`;
+ const obj=$('objective');
+ if(obj){
+  obj.hidden=false;obj.className='objective-panel adventure-objective';obj.dataset.state='adventure';
+  const frozen=level.mode==='ice'?level.arrows.filter(a=>!removed.has(a.id)&&iceState(level,a.id,removed).remaining>0).length:0;
+  obj.innerHTML=`<div class="adventure-objective-top"><span class="adventure-emblem ${level.mode}">${ADVENTURE_ICONS[level.mode]}</span><div><strong>${level.name}</strong><small>WORLD ${level.world} · ${level.worldName}</small></div><span class="adventure-difficulty">${level.mode==='ice'?`${frozen} frozen`:level.difficulty}</span></div><p id="adventureNote">${adventureInstruction()}</p><div class="adventure-sequence" aria-label="Repeating level order">${[['classic','Grand Maze'],['mirror','Mirror'],['ice','Ice Break']].map(([mode,label])=>`<span class="${mode===level.mode||(mode==='classic'&&['bomb','gates'].includes(level.mode))?'current':''}">${ADVENTURE_ICONS[mode]} ${label}</span>`).join('<i aria-hidden="true">→</i>')}</div>`;
+ }
+ if($('gameFootnote'))$('gameFootnote').textContent=`${level.difficulty} · ${levels.length} Adventure levels`;
 }
 function iceNotice(id){
  const status=iceState(level,id,new Set(run.removed));status.missing.forEach(key=>elements.get(key)?.g.classList.add('ice-trigger'));const entry=elements.get(id);if(entry&&!motion.matches)entry.g.animate([{transform:'translateX(-2px)'},{transform:'translateX(2px)'},{transform:'translateX(0)'}],{duration:260});
@@ -742,17 +890,26 @@ function syncHazards(previousRemoved=null,previousCountdown=null){
   if(isSwitch)entry.marker=pairBadge(entry.points[0],`S${level.switchIds.indexOf(id)+1}`,'switch-badge');
   if(entry.marker)entry.g.append(entry.marker);
  }
- $('objective').hidden=false;$('objective').className=`objective-panel adventure-objective hazard-objective ${level.mode}-objective`;
- const sequence=[['classic',level.mode==='bomb'?'Bomb':'Gates'],['mirror','Mirror'],['ice','Ice Break']].map(([mode,label],i)=>`<span class="${i===0?'current':''}">${i===0?ADVENTURE_ICONS[level.mode]:ADVENTURE_ICONS[mode]} ${label}</span>`).join('<i aria-hidden="true">→</i>');
- const header=`<div class="adventure-objective-top"><span class="adventure-emblem ${level.mode}">${ADVENTURE_ICONS[level.mode]}</span><div><strong>${level.name}</strong><small>WORLD ${level.world} · ${level.worldName}</small></div><span class="adventure-difficulty">${level.mechanicIntro?'NEW CHALLENGE':level.difficulty}</span></div>`;
- if(level.mode==='bomb'){
-  $('objective').innerHTML=header+`<div class="bomb-status ${bomb.defused?'defused':bomb.remaining<=2?'urgent':''}"><div><strong>${bomb.defused?'A CLEAR WAY FORWARD':'DEFUSE THE MARKED ARROW'}</strong><p id="adventureNote">${adventureInstruction()}</p></div><div id="bombCounter" class="bomb-counter" role="status" aria-label="${bomb.defused?'Bomb defused':`${bomb.remaining} successful move${bomb.remaining===1?'':'s'} left`}"><b>${bomb.defused?'✓':bomb.remaining}</b><span>${bomb.defused?'DEFUSED':'MOVES LEFT'}</span></div></div><div class="adventure-sequence">${sequence}</div>`;
-  if(previous){const old=bombState(level,previous,previousCountdown);if(!old.defused&&bomb.defused){tone('defuse');hazardBurst(project(level.arrows.find(a=>a.id===level.bombId).points[0]),'var(--defuse)');say('Bomb defused! Now clear the rest of the maze at your own pace.');}else if(old.remaining!==bomb.remaining&&!motion.matches)$('bombCounter').animate([{transform:'scale(1.2)'},{transform:'scale(1)'}],{duration:300});}
- }else{
-  $('objective').innerHTML=header+`<div class="gate-status" aria-label="Gate states">${['A','B'].map(group=>{const left=level.gates.filter(g=>g.group===group&&!removed.has(g.id)).length,open=group===gate.phase;return `<div class="gate-card ${open?'open':'closed'}" aria-label="Gate ${group}, ${open?'open':'closed'}, ${left} paths remaining"><b>${group}</b><span><strong>${left===0?'CLEARED':open?'OPEN':'CLOSED'}</strong><small>${left} path${left===1?'':'s'} left</small></span><i aria-hidden="true">${open?'↗':'⌑'}</i></div>`;}).join('<span class="gate-swap-symbol" aria-hidden="true">⇄</span>')}</div><div class="switch-count"><span>${gate.switchesLeft} switch${gate.switchesLeft===1?'':'es'} left</span><span>${gate.switchesLeft===1?'Clear open gates before the last switch.':'S-marked arrows swap A and B.'}</span></div><p id="adventureNote" class="gate-note">Closed-gate taps cost no heart. Check each arrow\'s exit too.</p><div class="adventure-sequence">${sequence}</div>`;
-  if(swapped){tone('gate');vibrate([10,25,10]);say(`Gate ${gate.phase} is open. ${gate.switchesLeft===1?'Clear the open gates before your last switch.':'Both gate groups have swapped.'}`);if(!motion.matches){$('stage').classList.remove('gates-swapped');void $('stage').offsetWidth;$('stage').classList.add('gates-swapped');document.querySelectorAll('.gate-card').forEach(card=>card.animate([{opacity:.5,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],{duration:400}));}}
+ const obj=$('objective');
+ if(obj){
+  obj.hidden=false;obj.className=`objective-panel adventure-objective hazard-objective ${level.mode}-objective`;
+  const sequence=[['classic',level.mode==='bomb'?'Bomb':'Gates'],['mirror','Mirror'],['ice','Ice Break']].map(([mode,label],i)=>`<span class="${i===0?'current':''}">${i===0?ADVENTURE_ICONS[level.mode]:ADVENTURE_ICONS[mode]} ${label}</span>`).join('<i aria-hidden="true">→</i>');
+  const header=`<div class="adventure-objective-top"><span class="adventure-emblem ${level.mode}">${ADVENTURE_ICONS[level.mode]}</span><div><strong>${level.name}</strong><small>WORLD ${level.world} · ${level.worldName}</small></div><span class="adventure-difficulty">${level.mechanicIntro?'NEW CHALLENGE':level.difficulty}</span></div>`;
+  if(level.mode==='bomb'){
+   obj.innerHTML=header+`<div class="bomb-status ${bomb.defused?'defused':bomb.remaining<=2?'urgent':''}"><div><strong>${bomb.defused?'A CLEAR WAY FORWARD':'DEFUSE THE MARKED ARROW'}</strong><p id="adventureNote">${adventureInstruction()}</p></div><div id="bombCounter" class="bomb-counter" role="status" aria-label="${bomb.defused?'Bomb defused':`${bomb.remaining} successful move${bomb.remaining===1?'':'s'} left`}"><b>${bomb.defused?'✓':bomb.remaining}</b><span>${bomb.defused?'DEFUSED':'MOVES LEFT'}</span></div></div><div class="adventure-sequence">${sequence}</div>`;
+  }else{
+   obj.innerHTML=header+`<div class="gate-status" aria-label="Gate states">${['A','B'].map(group=>{const left=level.gates.filter(g=>g.group===group&&!removed.has(g.id)).length,open=group===gate.phase;return `<div class="gate-card ${open?'open':'closed'}" aria-label="Gate ${group}, ${open?'open':'closed'}, ${left} paths remaining"><b>${group}</b><span><strong>${left===0?'CLEARED':open?'OPEN':'CLOSED'}</strong><small>${left} path${left===1?'':'s'} left</small></span><i aria-hidden="true">${open?'↗':'⌑'}</i></div>`;}).join('<span class="gate-swap-symbol" aria-hidden="true">⇄</span>')}</div><div class="switch-count"><span>${gate.switchesLeft} switch${gate.switchesLeft===1?'':'es'} left</span><span>${gate.switchesLeft===1?'Clear open gates before the last switch.':'S-marked arrows swap A and B.'}</span></div><p id="adventureNote" class="gate-note">Closed-gate taps cost no heart. Check each arrow\'s exit too.</p><div class="adventure-sequence">${sequence}</div>`;
+  }
  }
- $('gameFootnote').textContent=`${level.difficulty} · ${levels.length} Adventure levels`;
+ if(level.mode==='bomb'&&previous){
+  const old=bombState(level,previous,previousCountdown);
+  if(!old.defused&&bomb.defused){tone('defuse');hazardBurst(project(level.arrows.find(a=>a.id===level.bombId).points[0]),'var(--defuse)');say('Bomb defused! Now clear the rest of the maze at your own pace.');}
+  else if(old.remaining!==bomb.remaining&&!motion.matches){$('bombCounter')?.animate([{transform:'scale(1.2)'},{transform:'scale(1)'}],{duration:300});}
+ }else if(swapped){
+  tone('gate');vibrate([10,25,10]);say(`Gate ${gate.phase} is open. ${gate.switchesLeft===1?'Clear the open gates before your last switch.':'Both gate groups have swapped.'}`);
+  if(!motion.matches){$('stage').classList.remove('gates-swapped');void $('stage').offsetWidth;$('stage').classList.add('gates-swapped');document.querySelectorAll('.gate-card').forEach(card=>card.animate([{opacity:.5,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],{duration:400}));}
+ }
+ if($('gameFootnote'))$('gameFootnote').textContent=`${level.difficulty} · ${levels.length} Adventure levels`;
 }
 function gateNotice(id,last=false){
  const removed=new Set(run.removed),state=gateState(level,removed),ids=last?state.open:level.switchIds.filter(key=>!removed.has(key));ids.forEach(key=>elements.get(key)?.g.classList.add(last?'gate-needed':'switch-hint'));
@@ -778,11 +935,12 @@ function syncColorMechanics(previousColor=null){
   entry.marker?.remove();const badge=svgNode('g',{class:'color-letter',transform:`translate(${entry.points[0]})`,'aria-hidden':'true','pointer-events':'none'});badge.append(svgNode('circle',{r:10}));const letter=svgNode('text',{x:0,y:3.2,'text-anchor':'middle'});letter.textContent=arrow.color[0].toUpperCase();badge.append(letter);entry.marker=badge;entry.g.append(badge);
  }
  updateColorObjective();
- if(phaseChanged){say(`${COLOR_LABELS[previousColor]} complete · ${COLOR_LABELS[current]} unlocked! ${colorInstruction()}`);tone('unlock');vibrate([12,25,18]);const chip=$('objective').querySelector('.color-phase.current');if(chip&&!motion.matches){chip.animate([{transform:'scale(.85)',filter:'brightness(1.4)'},{transform:'scale(1.1)'},{transform:'scale(1)'}],{duration:620});const pop=document.createElement('span');pop.className='phase-unlock-icon';pop.setAttribute('aria-hidden','true');pop.innerHTML=lockSVG().replace('M6 9V6a4 4 0 0 1 8 0v3','M6 9V6a4 4 0 0 1 8 0');chip.append(pop);const animation=pop.animate([{opacity:0,transform:'translateY(6px) scale(.5)'},{opacity:1,transform:'translateY(-15px) scale(1.5)',offset:.4},{opacity:0,transform:'translateY(-35px) scale(1)'}],{duration:1000,fill:'forwards'});animation.finished.catch(()=>{}).finally(()=>pop.remove());}if(!motion.matches){$('stage').classList.remove('color-unlock-flash');void $('stage').offsetWidth;$('stage').classList.add('color-unlock-flash');}}
+ if(phaseChanged){say(`${COLOR_LABELS[previousColor]} complete · ${COLOR_LABELS[current]} unlocked! ${colorInstruction()}`);tone('unlock');vibrate([12,25,18]);const chip=$('objective')?.querySelector('.color-phase.current');if(chip&&!motion.matches){chip.animate([{transform:'scale(.85)',filter:'brightness(1.4)'},{transform:'scale(1.1)'},{transform:'scale(1)'}],{duration:620});const pop=document.createElement('span');pop.className='phase-unlock-icon';pop.setAttribute('aria-hidden','true');pop.innerHTML=lockSVG().replace('M6 9V6a4 4 0 0 1 8 0v3','M6 9V6a4 4 0 0 1 8 0');chip.append(pop);const animation=pop.animate([{opacity:0,transform:'translateY(6px) scale(.5)'},{opacity:1,transform:'translateY(-15px) scale(1.5)',offset:.4},{opacity:0,transform:'translateY(-35px) scale(1)'}],{duration:1000,fill:'forwards'});animation.finished.catch(()=>{}).finally(()=>pop.remove());}if(!motion.matches){$('stage').classList.remove('color-unlock-flash');void $('stage').offsetWidth;$('stage').classList.add('color-unlock-flash');}}
 }
 function updateColorObjective(){
- const removed=new Set(run.removed),current=activeColor(level,removed);$('objective').hidden=false;$('objective').classList.remove('gold-objective');$('objective').classList.add('color-objective');$('objective').dataset.state='color';$('remainingLabel').textContent='REMAINING';
- $('objective').innerHTML=`<div class="color-order-heading"><strong>COLOR ORDER</strong><span>BLUE → YELLOW → RED</span></div><div class="color-phase-row">${COLOR_ORDER.map((color,i)=>{const left=level.arrows.filter(a=>a.color===color&&!removed.has(a.id)).length,done=left===0,active=color===current;return `<div class="color-phase ${color} ${done?'done':active?'current':'locked'}" aria-label="${COLOR_LABELS[color]}, ${done?'complete':active?'current color':'locked'}, ${left} arrows remaining"><b>${done?'✓':i+1}</b><strong>${COLOR_LABELS[color]}</strong><span>${done?'✓':active?left:lockSVG()}</span></div>`;}).join('<i aria-hidden="true">›</i>')}</div><p>${current?`Clear all ${current} arrows first.`:'All three colors complete!'}<small>${current?(current==='red'?'Clear every red arrow to finish this puzzle.':`Clear every ${current} arrow to open the next color.`):'Every color is free.'}</small></p>`;
+ const obj=$('objective');if(!obj)return;
+ const removed=new Set(run.removed),current=activeColor(level,removed);obj.hidden=false;obj.classList.remove('gold-objective');obj.classList.add('color-objective');obj.dataset.state='color';if($('remainingLabel'))$('remainingLabel').textContent='REMAINING';
+ obj.innerHTML=`<div class="color-order-heading"><strong>COLOR ORDER</strong><span>BLUE → YELLOW → RED</span></div><div class="color-phase-row">${COLOR_ORDER.map((color,i)=>{const left=level.arrows.filter(a=>a.color===color&&!removed.has(a.id)).length,done=left===0,active=color===current;return `<div class="color-phase ${color} ${done?'done':active?'current':'locked'}" aria-label="${COLOR_LABELS[color]}, ${done?'complete':active?'current color':'locked'}, ${left} arrows remaining"><b>${done?'✓':i+1}</b><strong>${COLOR_LABELS[color]}</strong><span>${done?'✓':active?left:lockSVG()}</span></div>`;}).join('<i aria-hidden="true">›</i>')}</div><p>${current?`Clear all ${current} arrows first.`:'All three colors complete!'}<small>${current?(current==='red'?'Clear every red arrow to finish this puzzle.':`Clear every ${current} arrow to open the next color.`):'Every color is free.'}</small></p>`;
 }
 function lockSVG(){return '<svg viewBox="0 0 20 22" aria-hidden="true"><rect x="4" y="9" width="12" height="11" rx="2"/><path d="M6 9V6a4 4 0 0 1 8 0v3"/></svg>';}
 function showColorHow(){
@@ -802,7 +960,7 @@ function selectMode(mode){
 }
 
 function setupEvents(){
- $('hint').onclick=useHint;$('undo').onclick=doUndo;$('restart').onclick=showRestart;$('levelsButton').onclick=showLevels;$('how').onclick=showHow;$('brand').onclick=()=>showHome();$('homeButton').onclick=()=>showHome();$('settings').onclick=showSettings;$('sound').onclick=toggleSound;$('closeModal').onclick=closeModal;$('modal').addEventListener('click',e=>{if(e.target===$('modal'))closeModal();});$('zoomIn').onclick=()=>zoom(.25);$('zoomOut').onclick=()=>zoom(-.25);$('zoomReset').onclick=resetZoom;
+ $('hint').onclick=useHint;$('restart').onclick=showRestart;$('homeButton').onclick=()=>showHome();$('closeModal').onclick=closeModal;$('modal').addEventListener('click',e=>{if(e.target===$('modal'))closeModal();});if($('undo'))$('undo').onclick=doUndo;if($('levelsButton'))$('levelsButton').onclick=showLevels;if($('how'))$('how').onclick=showHow;if($('brand'))$('brand').onclick=()=>showHome();if($('settings'))$('settings').onclick=showSettings;if($('sound'))$('sound').onclick=toggleSound;if($('zoomIn'))$('zoomIn').onclick=()=>zoom(.25);if($('zoomOut'))$('zoomOut').onclick=()=>zoom(-.25);if($('zoomReset'))$('zoomReset').onclick=resetZoom;
  document.addEventListener('keydown',e=>{
   if(modalType){if(e.key==='Escape'){closeModal();return;}if(e.key==='Tab'){const list=[...document.querySelector('.modal-card').querySelectorAll('button:not([hidden]):not(:disabled), input')];const first=list[0],last=list.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}return;}
   if(e.ctrlKey||e.metaKey||e.altKey)return;if(view==='home'){if(e.key.toLowerCase()==='h')showHow();return;}if(e.key==='Escape'){showHome();return;}
@@ -821,11 +979,14 @@ async function boot(){
   const nextOpen=firstUnclearedLevel(profile.results,levels.length);
   profile.unlocked=Math.max(profile.unlocked,nextOpen);
   if(!profile.run||profile.run.outcome!=='playing'||profile.results[profile.run.level])profile.current=nextOpen;
-  dailyDate=todayKey();dailyState=readDailyState(storage,dailyDate);applySettings();
+  dailyDate=todayKey();dailyState=readDailyState(storage,dailyDate);
+  achievementsState=hydrateAchievements(readAchievements(storage),campaigns,dailyState);
+  writeAchievements(storage,achievementsState);
+  applySettings();
   level=levels[Math.min(levels.length,Math.max(1,profile.current))-1];
   run=profile.run?.level===profile.current?profile.run:newRun(profile.current,profile.settings.challenge);
   setupEvents();
-  homeUI=createHomeUI({getState:()=>({profile,levels,run,selectedMode,campaigns}),getDaily:()=>{const key=todayKey();dailyDate=key;dailyState=readDailyState(storage,key);return{dateKey:key,dateLabel:formatDailyDate(key),streak:getDisplayStreak(dailyState,key),bestStreak:dailyState.bestStreak||0,completedToday:isCompletedToday(dailyState,key)};},isVisible:()=>view==='home'&&!modalType&&!enteringHomeGame,onStart:startFromHome,onDaily:startDailyFromHome,onHelp:showHow,onLevels:showLevels,onSettings:showSettings,onSound:toggleSound,onFeature:showFeature,onMode:selectMode,onNote:()=>tone('escape')});
+  homeUI=createHomeUI({getState:()=>({profile,levels,run,selectedMode,campaigns}),getDaily:()=>{const key=todayKey();dailyDate=key;dailyState=readDailyState(storage,key);return{dateKey:key,dateLabel:formatDailyDate(key),streak:getDisplayStreak(dailyState,key),bestStreak:dailyState.bestStreak||0,completedToday:isCompletedToday(dailyState,key)};},getBadgeCount:()=>getBadgeSnapshot(achievementsState).filter(b=>b.isUnlocked).length,isVisible:()=>view==='home'&&!modalType&&!enteringHomeGame,onStart:startFromHome,onDaily:startDailyFromHome,onHelp:showHow,onLevels:showLevels,onSettings:showSettings,onBadges:showAchievements,onSound:toggleSound,onFeature:showFeature,onMode:selectMode,onNote:()=>tone('escape')});
   showHome(false);if(!saveAvailable)$('homeResumeCaption').textContent='Browser saving is unavailable. You can still play.';
   if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
  }catch(error){console.error('Failed to load puzzles:',error);$('homeStart').disabled=false;$('homeStartText').textContent='RETRY';$('homeStart').onclick=()=>location.reload();$('homeError').hidden=false;$('homeError').textContent='The puzzles could not load. Check your connection and tap Retry.';$('homeScreen').setAttribute('aria-busy','false');}

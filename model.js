@@ -1,5 +1,5 @@
 import {isLocked,isVictory,chooseExit,dependencies,moveGroup,groupBlockers,bombState,switchProtected} from './engine.js';
-export const DEFAULT_SETTINGS={sound:true,haptic:true,dark:false,dots:false,challenge:false};
+export const DEFAULT_SETTINGS={sound:true,haptic:true,dark:false,dots:false,challenge:false,showTimer:true};
 export function newRun(level,timed=false,rules='current'){return {level,rules,rulesRevision:2,removed:[],history:[],lives:3,hints:3,mistakes:0,elapsed:0,timed,outcome:'playing'};}
 export function rulesFor(level,run){return run.rules==='classic'?{...level,mode:'classic',...(['bomb','gates'].includes(level.mode)?{name:'Grand Maze'}:{})}:level;}
 export function getSafeArrow(level,run){return chooseExit(rulesFor(level,run),new Set(run.removed));}
