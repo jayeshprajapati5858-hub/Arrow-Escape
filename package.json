@@ -10,6 +10,7 @@
     "lint": "node --check server.js && node --check build.mjs && node --check app.js && node --check home.js && node --check engine.js && node --check model.js && node --check modes.js && node --check analytics.js && node --check sw.js"
   },
   "dependencies": {
+    "@vercel/analytics": "^1.4.2",
     "express": "^5.1.0"
   }
 }

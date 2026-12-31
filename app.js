@@ -1,9 +1,13 @@
+import {inject} from '@vercel/analytics';
 import {createHomeUI} from './home.js';
 import {analytics} from './analytics.js';
 import {direction,collisionDistance,motionRoute,isLocked,blockers,activeColor,COLOR_ORDER,iceState,moveGroup,bombState,gateState,switchProtected,dependencies} from './engine.js';
 import {newRun,getSafeArrow,move,undo,shouldNudge,rulesFor,progressOf,homeSnapshot,starGain,currentBombCountdown,firstUnclearedLevel} from './model.js';
 import {readCampaigns,writeCampaign,MODE_SELECTION_KEY} from './modes.js';
 import {todayKey,formatDailyDate,getDailyLevel,readDailyState,writeDailyState,getDisplayStreak,isCompletedToday,recordDailyCompletion} from './daily.js';
+
+// Initialize Vercel Web Analytics
+inject();
 const $=id=>document.getElementById(id),NS='http://www.w3.org/2000/svg';
 const BOMB_TUTORIAL_KEY='arrow-escape-bomb-tutorial-v1';
 let campaigns,selectedMode='adventure',levels,profile,run,level,busy=false,token=0,scale=1,pan={x:0,y:0},lastFocus,saveAvailable=true,view='home',homeUI=null,enteringHomeGame=false,pendingHomeStars=0,transformRaf=0,gestureResetTimer=0,lastClockText='';
