@@ -1,5 +1,9 @@
+import {inject} from '@vercel/analytics';
 import {createHomeUI} from './home.js';
 import {analytics} from './analytics.js';
+
+// Initialize Vercel Web Analytics
+inject();
 import {direction,collisionDistance,motionRoute,isLocked,blockers,activeColor,COLOR_ORDER,iceState,moveGroup,bombState,gateState,switchProtected,dependencies} from './engine.js';
 import {newRun,getSafeArrow,move,undo,shouldNudge,rulesFor,progressOf,homeSnapshot,starGain,currentBombCountdown,firstUnclearedLevel} from './model.js';
 import {readCampaigns,writeCampaign,MODE_SELECTION_KEY} from './modes.js';
