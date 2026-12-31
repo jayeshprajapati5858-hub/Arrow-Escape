@@ -41,6 +41,11 @@ export function createHomeUI(options){
    $('dailyStreakPill').setAttribute('aria-label',`${daily.streak} day streak`);
    dailyBtn.setAttribute('aria-label',`Daily Challenge for ${daily.dateLabel}${daily.completedToday?', completed':''}. Current streak: ${daily.streak} day${daily.streak===1?'':'s'}.`);
   }
+  const wallet=options.getWallet?.();
+  if(wallet&&$('homeCoins')&&$('homeCoinPill')){
+   $('homeCoins').textContent=String(wallet.coins);
+   $('homeCoinPill').setAttribute('aria-label',`${wallet.coins} coins`);
+  }
   const badgesBtn=$('homeBadges');
   if(badgesBtn){
    const unlockedCount=options.getBadgeCount?.()||0;
@@ -48,7 +53,7 @@ export function createHomeUI(options){
    badgesBtn.classList.toggle('has-badges',unlockedCount>0);
    badgesBtn.setAttribute('aria-label',`Open achievements (${unlockedCount} of 3 unlocked)`);
   }
-  syncSound();for(const id of ['homeStart','homeHelp','homeSound','homeSettings','homeBadges','homeJourney','homeGolden','homeKeys','mascotButton','modeOriginal','modeColor','modeAdventure'])if($(id))$(id).disabled=false;$('homeScreen').setAttribute('aria-busy','false');
+  syncSound();for(const id of ['homeStart','homeHelp','homeSound','homeSettings','homeBadges','homeSkins','homeJourney','homeGolden','homeKeys','mascotButton','modeOriginal','modeColor','modeAdventure'])if($(id))$(id).disabled=false;$('homeScreen').setAttribute('aria-busy','false');
   requestAnimationFrame(()=>{if(visible())collectStars(pendingStars,stats.stars);});
  }
  async function launch(){
@@ -56,7 +61,7 @@ export function createHomeUI(options){
   const a=overlay.animate([{opacity:0},{opacity:1,offset:.16},{opacity:1,offset:.78},{opacity:0}],{duration:650,fill:'both'});try{await a.finished;}catch{}finally{overlay.hidden=true;overlay.classList.remove('launching');$('homeScreen').classList.remove('home-leaving');a.cancel();}
  }
  $('modeAdventure').onclick=()=>options.onMode('adventure');$('modeOriginal').onclick=()=>options.onMode('original');$('modeColor').onclick=()=>options.onMode('color');
- $('homeStart').onclick=()=>options.onStart();if($('dailyChallengeBtn'))$('dailyChallengeBtn').onclick=()=>options.onDaily?.();$('homeHelp').onclick=options.onHelp;$('homeSound').onclick=options.onSound;$('homeSettings').onclick=options.onSettings;if($('homeBadges'))$('homeBadges').onclick=()=>options.onBadges?.();$('homeJourney').onclick=options.onLevels;$('homeGolden').onclick=()=>options.onFeature('golden');$('homeKeys').onclick=()=>options.onFeature('keys');$('mascotButton').onclick=()=>tip(true);
+ $('homeStart').onclick=()=>options.onStart();if($('dailyChallengeBtn'))$('dailyChallengeBtn').onclick=()=>options.onDaily?.();$('homeHelp').onclick=options.onHelp;$('homeSound').onclick=options.onSound;$('homeSettings').onclick=options.onSettings;if($('homeBadges'))$('homeBadges').onclick=()=>options.onBadges?.();if($('homeSkins'))$('homeSkins').onclick=()=>options.onSkins?.();$('homeJourney').onclick=options.onLevels;$('homeGolden').onclick=()=>options.onFeature('golden');$('homeKeys').onclick=()=>options.onFeature('keys');$('mascotButton').onclick=()=>tip(true);
  $('homeScreen').addEventListener('pointerdown',e=>{if(e.target.closest('button,a')||!visible()||reduced.matches)return;const box=$('homeScreen').getBoundingClientRect(),n=document.createElement('i');n.className='home-ripple';n.style.left=`${e.clientX-box.left}px`;n.style.top=`${e.clientY-box.top}px`;$('homeScreen').append(n);const a=n.animate([{transform:'translate(-50%,-50%) scale(.2)',opacity:.6},{transform:'translate(-50%,-50%) scale(8)',opacity:0}],{duration:650,easing:'ease-out',fill:'forwards'});a.finished.catch(()=>{}).finally(()=>n.remove());});
  setInterval(()=>tip(),8000);return{render,launch,syncSound,clearEffects};
 }

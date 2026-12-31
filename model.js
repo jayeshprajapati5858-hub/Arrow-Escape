@@ -61,21 +61,74 @@ export function firstUnclearedLevel(results,total){
 }
 export function restoreProfile(raw,levels){
  const result={version:3,unlocked:1,current:1,guideSteps:0,results:{},settings:{...DEFAULT_SETTINGS},run:null};
+ const hasUids=Array.isArray(levels)&&levels.some(l=>typeof l?.uid==='string'&&l.uid.length>0);
+ const uidToIndex=new Map();
+ if(hasUids)levels.forEach((l,i)=>{if(l?.uid)uidToIndex.set(l.uid,i+1);});
+ const hasPictureLevels=hasUids&&levels.some(l=>typeof l?.uid==='string'&&l.uid.startsWith('adventure-pic-'));
+ if(hasUids){result.uidMapVersion=1;result.resultUids={};result.runUid=null;}
  if(!raw||typeof raw!=='object'||![1,2,3].includes(raw.version))return result;
- const legacy=raw.version===1,mapLevel=n=>legacy?Math.max(1,levels.findIndex(l=>l.legacyIndex===n)+1):n;
+ const legacy=raw.version===1;
+ const legacyUidMigration=!legacy&&!raw.uidMapVersion&&!raw.resultUids&&hasPictureLevels;
+ const mapLevel=n=>{
+  if(legacy)return Math.max(1,levels.findIndex(l=>l.legacyIndex===n)+1);
+  if(legacyUidMigration)return uidToIndex.get(`adventure-${n}`)||n;
+  return n;
+ };
  for(const key of Object.keys(DEFAULT_SETTINGS))if(typeof raw.settings?.[key]==='boolean')result.settings[key]=raw.settings[key];
  const oldMax=legacy?60:levels.length;
- for(const[key,value]of Object.entries(raw.results||{})){if(int(Number(key),1,oldMax,0)&&value&&typeof value==='object')result.results[mapLevel(Number(key))]={stars:int(value.stars,1,3,1),elapsed:Number.isFinite(value.elapsed)&&value.elapsed>=0?value.elapsed:0};}
+ const normalizeResult=value=>({stars:int(value.stars,1,3,1),elapsed:Number.isFinite(value.elapsed)&&value.elapsed>=0?value.elapsed:0});
+ if(hasUids&&raw.resultUids&&typeof raw.resultUids==='object'){
+  for(const[uid,value]of Object.entries(raw.resultUids)){
+   const idx=uidToIndex.get(uid);
+   if(idx&&value&&typeof value==='object'){
+    const entry=normalizeResult(value);
+    result.results[idx]=entry;
+    result.resultUids[uid]=entry;
+   }
+  }
+  for(const[key,value]of Object.entries(raw.results||{})){
+   const n=int(Number(key),1,levels.length,0);
+   if(!n||!value||typeof value!=='object'||result.results[n])continue;
+   const uid=levels[n-1]?.uid;
+   if(uid&&raw.resultUids[uid])continue;
+   if(uid&&Object.prototype.hasOwnProperty.call(raw.resultUids,uid))continue;
+   if(!raw.uidMapVersion){
+    const entry=normalizeResult(value);
+    result.results[n]=entry;
+    if(uid)result.resultUids[uid]=entry;
+   }
+  }
+ }else{
+  for(const[key,value]of Object.entries(raw.results||{})){
+   if(int(Number(key),1,oldMax,0)&&value&&typeof value==='object'){
+    const mapped=mapLevel(Number(key));
+    if(mapped>=1&&mapped<=levels.length){
+     const entry=normalizeResult(value);
+     result.results[mapped]=entry;
+     if(hasUids&&levels[mapped-1]?.uid)result.resultUids[levels[mapped-1].uid]=entry;
+    }
+   }
+  }
+ }
  const nextUncleared=firstUnclearedLevel(result.results,levels.length);
  const maxResultNext=Object.keys(result.results).reduce((m,k)=>Math.max(m,Math.min(levels.length,Number(k)+1)),1);
  const oldUnlocked=int(raw.unlocked,1,oldMax,1);
- result.unlocked=Math.max(mapLevel(oldUnlocked),maxResultNext,nextUncleared);
+ result.unlocked=Math.min(levels.length,Math.max(Math.min(levels.length,mapLevel(oldUnlocked)),maxResultNext,nextUncleared));
  const rawCurrent=int(raw.current,1,oldMax,0);
  const mappedCurrent=rawCurrent?mapLevel(rawCurrent):nextUncleared;
  result.current=Math.min(result.unlocked,Math.max(1,mappedCurrent));
  result.guideSteps=legacy?2:int(raw.guideSteps,0,2,0);
- const r=raw.run,level=levels[result.current-1];
- if(r&&r.level===rawCurrent&&Array.isArray(r.removed)&&level){
+ const r=raw.run;
+ let runTarget=0;
+ if(r&&Array.isArray(r.removed)){
+  if(hasUids&&typeof r.runUid==='string'&&uidToIndex.has(r.runUid))runTarget=uidToIndex.get(r.runUid);
+  else if(hasUids&&typeof raw.runUid==='string'&&uidToIndex.has(raw.runUid))runTarget=uidToIndex.get(raw.runUid);
+  else if(r.level===rawCurrent&&rawCurrent)runTarget=mapLevel(rawCurrent);
+ }
+ if(runTarget>=1&&runTarget<=levels.length&&runTarget>result.unlocked)result.unlocked=runTarget;
+ if(runTarget>=1&&runTarget<=levels.length)result.current=runTarget;
+ const level=levels[result.current-1];
+ if(r&&runTarget===result.current&&Array.isArray(r.removed)&&level){
   const rules=raw.version<3||r.rules==='classic'||(['bomb','gates'].includes(level.mode)&&r.rulesRevision!==2)?'classic':'current';
   const valid=new Set(level.arrows.map(a=>a.id));let removed=[...new Set(r.removed.filter(x=>valid.has(x)))];
   if(level.mode==='mirror'&&rules!=='classic')removed=removed.filter(id=>moveGroup(level,id).every(key=>removed.includes(key)));
@@ -85,6 +138,7 @@ export function restoreProfile(raw,levels){
   const bombCountdown=active.mode==='bomb'&&!removed.includes(active.bombId)?(Number.isInteger(r.bombCountdown)&&r.bombCountdown>=1&&r.bombCountdown<=active.bombMoves?r.bombCountdown:Math.max(1,active.bombMoves-removed.length)):null;
   const outcome=lives===0?'lost':isVictory(active,new Set(removed))?'won':'playing';
   result.run={...newRun(result.current,!!r.timed,rules),removed,history,lives,bombCountdown,hints:int(r.hints,0,3,3),mistakes:int(r.mistakes,0,10000,3-lives),elapsed:Number.isFinite(r.elapsed)&&r.elapsed>=0?Math.min(r.elapsed,864000):0,outcome};
+  if(hasUids&&level.uid)result.runUid=level.uid;
   if(outcome==='won'&&result.results[result.current])result.current=nextUncleared;
  }else if(result.results[result.current]){
   result.current=nextUncleared;

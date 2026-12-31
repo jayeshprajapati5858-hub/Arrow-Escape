@@ -19,6 +19,7 @@ const STATIC_FILES = [
   'home.js',
   'daily.js',
   'achievements.js',
+  'skins.js',
   'engine.js',
   'model.js',
   'modes.js',
